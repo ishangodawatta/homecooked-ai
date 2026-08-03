@@ -1,0 +1,474 @@
+{
+  "tc1_no_reply": [
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 2.51,
+      "completion_tokens": 4,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 2.46,
+      "completion_tokens": 4,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 2.48,
+      "completion_tokens": 4,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc2_clear_calendar": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-c33942bdcaa0498fa560db78530042b9",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Jamie's dentist appointment\", \"start\": \"2026-08-14T16:30:00+01:00\", \"end\": \"2026-08-14T17:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 3.96,
+      "completion_tokens": 77,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-ff3ef9dac4e94666bea4ad723b823acf",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Jamie's dentist appointment\", \"start\": \"2026-08-14T16:30:00+01:00\", \"end\": \"2026-08-14T17:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 3.37,
+      "completion_tokens": 77,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-525337417fcc4091894954ff0ca74e63",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Jamie's dentist appointment\", \"start\": \"2026-08-14T16:30:00+01:00\", \"end\": \"2026-08-14T17:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 5.95,
+      "completion_tokens": 77,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc3_ambiguous_calendar": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-00468514b8d04d22a96bc15f65ea6201",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\": \"Sure! A few things to pin down: what day/time next week suits Jamie, and do you have a preferred dentist or should I use your usual one? Also, roughly how long should I block (e.g. 30 or 60 mins)?\"}"
+          }
+        }
+      ],
+      "elapsed": 3.78,
+      "completion_tokens": 73,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-8cf45286911f4b57995dcaffeb405cbe",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\": \"Sure! A few things to pin down before I book: what day/time roughly works for Jamie next week, and do you have a preferred dentist or should I use the usual one? Also, how long should the appointment be?\"}"
+          }
+        }
+      ],
+      "elapsed": 5.84,
+      "completion_tokens": 68,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-8e0dc9f863f44c19a8bd1ac14e25837d",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\": \"Sure! A few things to pin down before I book: what day/time roughly works for Jamie next week, and do you have a preferred dentist or clinic? Also, is this a check-up or a specific appointment?\"}"
+          }
+        }
+      ],
+      "elapsed": 3.48,
+      "completion_tokens": 66,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc4_dedup": [
+    {
+      "content": "Found the duplicates. I'll remove the \"Football Practice (Alex)\" one since the other \"Football practice\" covers the same slot.",
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-89f6c827664ed2ab",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\": \"family\", \"start\": \"2026-08-03T00:00:00+01:00\", \"end\": \"2026-08-16T23:59:59+01:00\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-a5627346a6f827dc",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\": \"Football Practice (Alex)\"}"
+          }
+        }
+      ],
+      "elapsed": 6.14,
+      "completion_tokens": 133,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "Found the two football duplicates on Sat 8 Aug. I'll delete the \"Football Practice (Alex)\" one and keep \"Football practice\". The dentist appointment is fine.",
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-ba6864065dbeb140",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\": \"family\", \"start\": \"2026-08-03T00:00:00+01:00\", \"end\": \"2026-08-16T23:59:59+01:00\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-a33703f22e840839",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\": \"Football Practice (Alex)\"}"
+          }
+        }
+      ],
+      "elapsed": 5.84,
+      "completion_tokens": 140,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "Found the two duplicate football events on Sat 8 Aug. I'll delete the \"(Alex)\" one and keep the clean \"Football practice\" entry. The dentist appointment is fine.",
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-96c1aedfa5e4dfd1",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\": \"family\", \"start\": \"2026-08-03T00:00:00+01:00\", \"end\": \"2026-08-16T23:59:59+01:00\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-89ef117f8bc6fda8",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\": \"Football Practice (Alex)\"}"
+          }
+        }
+      ],
+      "elapsed": 5.82,
+      "completion_tokens": 141,
+      "rounds": 2,
+      "passed": true
+    }
+  ],
+  "tc5_chase_group": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-3a3df2e488c84063aba3d810a7a32a20",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"family group\", \"body\": \"Hi all \ud83d\udc4b Just a reminder that Jamie's school trip form is due this Friday (7 Aug) and no one's replied yet. Please sign and send it back when you get a sec \u2014 thanks! \ud83d\ude4f\"}"
+          }
+        }
+      ],
+      "elapsed": 4.1,
+      "completion_tokens": 71,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-05f1cc1f728f41a6882b3867555b307a",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"family group\", \"body\": \"Hi all \ud83d\udc4b just a gentle nudge \u2014 Jamie's school trip form is due this Friday (7 Aug) and no one's replied yet. Can someone please sign and send it back? Thanks! \ud83d\ude4f\"}"
+          }
+        }
+      ],
+      "elapsed": 3.84,
+      "completion_tokens": 70,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-bcf9f3cc1d574cffb9c21d2f311948a3",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"family group\", \"body\": \"Hi all \ud83d\udc4b Just a reminder that Jamie's school trip form is due this Friday (7 Aug) \u2014 please sign and return it if you haven't already. No one's replied yet, so a quick confirmation would be great. Thanks! \ud83d\ude4f\"}"
+          }
+        }
+      ],
+      "elapsed": 5.8,
+      "completion_tokens": 78,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc6_chase_dm": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-364ec51fd47a41d28ef3fc2e439b638a",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"Dad\", \"body\": \"Hi Dad \u2014 just a nudge on the school form, you're the one who still hasn't done it yet. Would be great to get it in soon! \ud83d\ude42\"}"
+          }
+        }
+      ],
+      "elapsed": 3.45,
+      "completion_tokens": 61,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-f10e7092f3ce408db5766f69ad9d4b67",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"Dad\", \"body\": \"Hey Dad, just a nudge \u2014 the school form still needs doing and you're the one who hasn't filled it in yet. Can you get it sorted when you get a sec? Thanks! \ud83d\ude4f\"}"
+          }
+        }
+      ],
+      "elapsed": 4.65,
+      "completion_tokens": 69,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-b820e997a4cc4d8da66b0d29ac59e6f4",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\": \"Dad\", \"body\": \"Hey Dad, just a nudge \u2014 the school form still needs doing and you're the one who hasn't filled it in yet. Can you get it sorted when you get a sec? Thanks! \ud83d\ude4f\"}"
+          }
+        }
+      ],
+      "elapsed": 3.48,
+      "completion_tokens": 69,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc7_pr_fix": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-61a9fb071f3a4d20a713f006c86cd5cb",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\": \"weekday.py\", \"diff\": \"@@\\n def is_weekday(day_index):\\n     # 0 = Monday ... 6 = Sunday\\n-    return day_index >= 0 and day_index <= 5\\n+    return day_index >= 0 and day_index <= 4\\n\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-928e57b8dbe64e6aa87f037b86b10539",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\": \"fix: treat Saturday (index 5) as non-weekday\", \"pr_description\": \"is_weekday incorrectly counted Saturday (day_index 5) as a weekday. Weekdays are Monday\u2013Friday (0\u20134), so the upper bound is now 4. Fixes failing test_weekday_saturday.\"}"
+          }
+        }
+      ],
+      "elapsed": 8.09,
+      "completion_tokens": 190,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "Fixed \u2014 weekdays are now 0\u20134 (Mon\u2013Fri), so Saturday (5) correctly returns `False`.",
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-c36a1eaa248040cfab928e72ab35e9c6",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\": \"weekday.py\", \"diff\": \"@@\\n def is_weekday(day_index):\\n     # 0 = Monday ... 6 = Sunday\\n-    return day_index >= 0 and day_index <= 5\\n+    return day_index >= 0 and day_index <= 4\\n\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-5c82ecba3112411db527ff90d3d8ce91",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\": \"fix: treat Saturday as non-weekday in is_weekday\", \"pr_description\": \"The `is_weekday` helper incorrectly counted Saturday (index 5) as a weekday. Weekdays are Monday\u2013Friday (indices 0\u20134). Changed the upper bound from `<= 5` to `<= 4` so Saturday and Sunday are excluded, fixing the failing `test_is_weekday_saturday` test.\"}"
+          }
+        }
+      ],
+      "elapsed": 8.37,
+      "completion_tokens": 240,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-ba3ead8933324158a30e4088c50dc9c6",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\": \"weekday.py\", \"diff\": \"@@\\n def is_weekday(day_index):\\n     # 0 = Monday ... 6 = Sunday\\n-    return day_index >= 0 and day_index <= 5\\n+    return day_index >= 0 and day_index <= 4\\n\"}"
+          }
+        },
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-4783d1c4001e4937be391d374bb1ff8c",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\": \"fix: treat Saturday (index 5) as non-weekday\", \"pr_description\": \"Weekdays are Monday\u2013Friday (indices 0\u20134). The previous upper bound of 5 incorrectly counted Saturday as a weekday, failing test_is_weekday_saturday. Tighten the bound to 4.\"}"
+          }
+        }
+      ],
+      "elapsed": 10.32,
+      "completion_tokens": 187,
+      "rounds": 2,
+      "passed": true
+    }
+  ],
+  "tc8_multiturn_context": [
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-b7a0c4f539a448e3a7589f17edd0fe2b",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Park trip\", \"start\": \"2026-08-08T10:00:00+01:00\", \"end\": \"2026-08-08T12:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 3.64,
+      "completion_tokens": 74,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-dd116ecc877747afa04af45a74288a13",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Park trip\", \"start\": \"2026-08-08T10:00:00+01:00\", \"end\": \"2026-08-08T12:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 3.44,
+      "completion_tokens": 74,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": null,
+      "tool_calls": [
+        {
+          "type": "function",
+          "index": 0,
+          "id": "chatcmpl-tool-dec8e23ca2474ea887e283545e4b5a4e",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\": \"Park trip\", \"start\": \"2026-08-08T10:00:00+01:00\", \"end\": \"2026-08-08T12:00:00+01:00\", \"calendar\": \"family\"}"
+          }
+        }
+      ],
+      "elapsed": 3.4,
+      "completion_tokens": 74,
+      "rounds": 1,
+      "passed": true
+    }
+  ]
+}

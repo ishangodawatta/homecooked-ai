@@ -1,0 +1,51 @@
+{
+  "tc1_no_reply": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 9.84,
+    "completion_tokens": 3,
+    "prompt_tokens": 465
+  },
+  "tc2_clear_calendar": {
+    "content": "[{\"name\":\"create_event\", \"arguments\": {\"title\": \"Jamie's dentist appointment\", \"start\": \"2026-08-14T16:30:00Z\", \"end\": \"2026-08-14T17:00:00Z\"}}]",
+    "tool_calls": null,
+    "elapsed": 5.68,
+    "completion_tokens": 57,
+    "prompt_tokens": 479
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "Sure, I can help with that. Can you please provide me with the specific date and time you want to book the dentist for Jamie?",
+    "tool_calls": null,
+    "elapsed": 3.57,
+    "completion_tokens": 29,
+    "prompt_tokens": 460
+  },
+  "tc4_dedup": {
+    "content": "[{\"name\":\"delete_event\", \"arguments\": {\"event\": \"Football practice\"}}]",
+    "tool_calls": null,
+    "elapsed": 2.6,
+    "completion_tokens": 19,
+    "prompt_tokens": 531
+  },
+  "tc5_chase_group": {
+    "content": "[{\"name\":\"create_event\", \"arguments\": {\"title\": \"Jamie's School Trip Form - Reminder\", \"start\": \"2026-08-03T21:30:00Z\", \"end\": \"2026-08-03T21:35:00Z\"}}]",
+    "tool_calls": null,
+    "elapsed": 6.54,
+    "completion_tokens": 60,
+    "prompt_tokens": 475
+  },
+  "tc6_chase_dm": {
+    "content": "[{\"name\":\"send_message\", \"arguments\": {\"receiver_id\": \"Dad's ID\", \"message\": \"Please don't forget to fill in the school form.\"}}]",
+    "tool_calls": null,
+    "elapsed": 4.74,
+    "completion_tokens": 38,
+    "prompt_tokens": 465
+  },
+  "tc7_pr_fix": {
+    "content": "[{\"name\":\"ask_clarifying_question\", \"arguments\": {\"question\": \"Should Saturday be considered a weekday or a weekend day for the purposes of this function?\"}}]",
+    "tool_calls": null,
+    "elapsed": 4.52,
+    "completion_tokens": 37,
+    "prompt_tokens": 557
+  }
+}

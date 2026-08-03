@@ -1,0 +1,101 @@
+{
+  "tc1_no_reply": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 5.98,
+    "completion_tokens": 217,
+    "prompt_tokens": 441
+  },
+  "tc2_clear_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_yweyj06x",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"title\":\"Jamie's dentist appointment\",\"start\":\"2026-08-14T16:30+01:00\",\"end\":\"2026-08-14T17:00+01:00\",\"calendar\":\"family\"}"
+        }
+      }
+    ],
+    "elapsed": 23.73,
+    "completion_tokens": 1227,
+    "prompt_tokens": 460
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_iv14gat8",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Which day next week would work for Jamie? Also, do you have a preferred time?\"}"
+        }
+      }
+    ],
+    "elapsed": 17.94,
+    "completion_tokens": 922,
+    "prompt_tokens": 436
+  },
+  "tc4_dedup": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_86gx70nq",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "delete_event",
+          "arguments": "{\"event\":\"Football Practice (Alex)\"}"
+        }
+      }
+    ],
+    "elapsed": 34.34,
+    "completion_tokens": 1725,
+    "prompt_tokens": 520
+  },
+  "tc5_chase_group": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_s4fetrku",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Hey! Just to be clear\u2014do you mean the form is due at a specific time on Friday, or is it due by the end of the day? \ud83d\ude0a\"}"
+        }
+      }
+    ],
+    "elapsed": 74.16,
+    "completion_tokens": 3572,
+    "prompt_tokens": 451
+  },
+  "tc6_chase_dm": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_bier38kl",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Hey! Do you want to set a calendar reminder for Dad to complete the school form, or send a direct WhatsApp message? \ud83d\ude0a\"}"
+        }
+      }
+    ],
+    "elapsed": 36.92,
+    "completion_tokens": 1835,
+    "prompt_tokens": 441
+  },
+  "tc7_pr_fix": {
+    "content": "Fixed! \ud83d\udc1e\n\nCommit: fix: exclude Saturday from weekday index\n\nPR: Only Mon-Fri (0-4) are weekdays",
+    "tool_calls": null,
+    "elapsed": 64.07,
+    "completion_tokens": 3107,
+    "prompt_tokens": 534
+  }
+}
