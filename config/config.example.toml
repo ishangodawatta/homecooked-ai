@@ -1,0 +1,44 @@
+# infer-butler optional configuration.
+# Copy to config/config.toml to use it. Without config.toml the gateway uses
+# one backend, BACKEND_URL from .env, and offers every model that backend lists.
+# Every section is described in README.md, section "config.toml".
+
+# One [[backends]] table per model server. Each has its own queue slots.
+[[backends]]
+name = "ollama"
+url = "http://127.0.0.1:11434/v1"
+concurrency = 1
+# Name of an environment variable in .env holding the backend's own key.
+# api_key_env = "OLLAMA_API_KEY"
+
+# [[backends]]
+# name = "llama-server"
+# url = "http://127.0.0.1:8080/v1"
+# concurrency = 1
+
+# One [[models]] table per model callers may ask for. When a backend has no
+# [[models]] entries, every model it lists is offered under its own name.
+[[models]]
+name = "gemma3-4b"                    # name callers send as "model"
+backend = "ollama"
+backend_model = "gemma3:4b"  # name the backend knows
+aliases = ["vision"]
+
+# A recipe is a model name that fills in a backend model, a system prompt and,
+# optionally, a JSON schema for response_format. Callers send only user messages.
+[[recipes]]
+name = "receipt-extract"
+model = "gemma3-4b"
+system_prompt = "Extract the merchant, date and total from the receipt image."
+# Inline JSON schema, or schema_file = "schemas/receipt.json" (relative to config/).
+schema = '''
+{
+  "type": "object",
+  "properties": {
+    "merchant": {"type": "string"},
+    "date": {"type": "string"},
+    "total": {"type": "number"}
+  },
+  "required": ["merchant", "date", "total"]
+}
+'''

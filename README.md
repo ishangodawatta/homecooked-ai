@@ -1,0 +1,657 @@
+# infer-butler
+
+infer-butler is a small gateway that sits in front of a model server you
+already run (Ollama, llama.cpp's `llama-server`, or any OpenAI-compatible
+server) and gives each caller its own key, a fair queue and a safe way in from
+your tailnet or the internet. Any OpenAI SDK works with it by changing
+`base_url`.
+
+> **Status: pre-release.** This README is the contract the gateway is being
+> built to match. `./setup` and `compose.yaml` exist; the gateway image does
+> not yet, so `docker compose up` will fail until it does.
+
+## Contents
+
+- [Who it is for](#who-it-is-for)
+- [Quick start](#quick-start)
+- [Using it](#using-it)
+- [Front doors](#front-doors)
+- [Managing keys](#managing-keys)
+- [Configuration reference](#configuration-reference)
+- [API reference](#api-reference)
+- [Queue, lock file and limits](#queue-lock-file-and-limits)
+- [Logs](#logs)
+- [Troubleshooting](#troubleshooting)
+- [How it compares](#how-it-compares)
+- [Licence](#licence)
+
+## Who it is for
+
+- You have one machine with a GPU, or a fast CPU, running a local model
+  server, and you want your other machines, scripts or agents to use it.
+- You want each caller to have its own key you can revoke, without running a
+  database.
+- You want jobs to wait their turn when the machine is busy, rather than
+  overload it or fail.
+- You sometimes need the hardware to yourself, for example for benchmarks, and
+  want the gateway to pause while you have it.
+
+It is not a router between models or providers, it does not download or run
+models, and it has no web UI or billing. See
+[What it does not do](#what-it-does-not-do).
+
+## Quick start
+
+You need Linux, Docker Engine with the Compose plugin, `curl`, and a model
+server already running on this machine (for example Ollama).
+
+```sh
+git clone <repository URL> infer-butler   # the public URL is not set yet
+cd infer-butler
+./setup
+```
+
+`./setup` checks Docker, finds your model server, asks which
+[front door](#front-doors) you want, writes `.env`, creates your first caller
+key, starts the containers, waits for the gateway to be healthy and makes one
+test call. It ends with something like:
+
+```text
+== Summary
+Local base URL:  http://127.0.0.1:8642/v1
+Remote base URL: https://infer-butler.example-tailnet.ts.net/v1
+Front door:      Tailscale Serve (your tailnet only)
+
+Caller key 'default' (shown once; store it now, it cannot be shown again):
+
+  ibk_3q0V...
+```
+
+The key is shown once. Store it in your password manager or in an environment
+variable on the calling machine:
+
+```sh
+export INFER_BUTLER_KEY=ibk_...
+curl http://127.0.0.1:8642/v1/models -H "Authorization: Bearer $INFER_BUTLER_KEY"
+```
+
+### Setup without questions
+
+Every question has a flag, so setup can run from a script:
+
+```sh
+./setup --yes --backend http://127.0.0.1:11434/v1 --front-door none
+./setup --yes --front-door tailscale --ts-authkey-file ~/ts-authkey.txt
+./setup --yes --front-door tailscale --funnel --ts-authkey-file ~/ts-authkey.txt
+./setup --yes --front-door cloudflare --cf-token-file ~/cf-token.txt --cf-hostname llm.example.com
+```
+
+| Flag | Meaning |
+|---|---|
+| `--yes` | Ask nothing; use flags and defaults. Also the behaviour when input is not a terminal. |
+| `--backend URL` | OpenAI-compatible base URL of the model server. `/v1` is added if missing. Default: the first of `127.0.0.1:11434` (Ollama) and `127.0.0.1:8080` (llama-server) that answers. |
+| `--front-door NAME` | `none`, `tailscale` or `cloudflare`. Default: `none`. |
+| `--ts-authkey-file PATH` | File holding a Tailscale auth key. Copied to `secrets/ts-authkey`. |
+| `--funnel` | Use Tailscale Funnel (public internet) instead of Serve. Implies `--front-door tailscale`. |
+| `--cf-token-file PATH` | File holding a Cloudflare Tunnel token. Copied to `secrets/cf-tunnel-token`. |
+| `--cf-hostname NAME` | Public hostname of the tunnel; used only to print the URL. |
+| `--lock-file PATH` | Absolute host path of a [lock file](#lock-file). |
+| `--key-name NAME` | Name of the first caller key. Default: `default`. |
+| `--force` | Rewrite `.env` from `.env.example` and replace the keys file. Both are backed up first (`.env.bak.<time>`, `state/keys.json.bak.<time>`). |
+| `--no-start` | Write the files but do not start containers. |
+| `--dry-run` | Print what would be done and change nothing. Only read-only checks run. |
+
+Setup is safe to rerun. Without `--force` it keeps the existing `.env`, the
+existing keys and any saved front-door secret, and flags that would change
+`.env` are ignored with a warning. Detection only lists models
+(`GET /v1/models`); it never loads one.
+
+## Using it
+
+The gateway speaks the OpenAI chat completions API. Use the base URL setup
+printed: `http://127.0.0.1:8642/v1` on the machine itself, or the remote URL
+from elsewhere. The examples assume a model called `gemma3:4b`; use any name
+from `GET /v1/models`.
+
+### curl
+
+```sh
+curl "$BASE_URL/chat/completions" \
+  -H "Authorization: Bearer $INFER_BUTLER_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "gemma3:4b", "messages": [{"role": "user", "content": "Say hello."}]}'
+```
+
+### Python (openai SDK)
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(
+    base_url=os.environ["BASE_URL"],          # for example http://127.0.0.1:8642/v1
+    api_key=os.environ["INFER_BUTLER_KEY"],
+    timeout=900,                               # jobs may wait in the queue
+)
+
+reply = client.chat.completions.create(
+    model="gemma3:4b",
+    messages=[{"role": "user", "content": "Say hello."}],
+)
+print(reply.choices[0].message.content)
+
+# Streaming works the same way.
+for chunk in client.chat.completions.create(
+    model="gemma3:4b",
+    messages=[{"role": "user", "content": "Count to five."}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+### JavaScript (openai SDK)
+
+```js
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: process.env.BASE_URL,
+  apiKey: process.env.INFER_BUTLER_KEY,
+  timeout: 900_000,
+});
+
+const reply = await client.chat.completions.create({
+  model: "gemma3:4b",
+  messages: [{ role: "user", content: "Say hello." }],
+});
+console.log(reply.choices[0].message.content);
+```
+
+Images (`image_url` content parts) and structured output
+(`response_format` with `json_schema`) are passed to the backend unchanged, so
+they work when the backend and model support them.
+
+The OpenAI SDKs retry 429 and 5xx responses on their own and honour
+`Retry-After`, which suits the gateway's [queue errors](#errors).
+
+### Behind a router (NVIDIA NeMo Switchyard, LiteLLM)
+
+infer-butler does not choose between models or providers. A router does that,
+and infer-butler is one OpenAI-compatible provider the router can send
+requests to. Give the router a provider entry with the base URL, a key made for
+it (`./butler keys add router`) and the model names from `GET /v1/models`.
+
+For the LiteLLM proxy, in its `config.yaml`:
+
+```yaml
+model_list:
+  - model_name: local-gemma
+    litellm_params:
+      model: openai/gemma3:4b        # "openai/" means any OpenAI-compatible server
+      api_base: https://infer-butler.example-tailnet.ts.net/v1
+      api_key: os.environ/INFER_BUTLER_KEY
+```
+
+For NVIDIA NeMo Switchyard or any other router, add an OpenAI-compatible
+provider with the same three values. If the router runs behind Cloudflare
+Access, it must also send the Access headers described under
+[Cloudflare Tunnel](#cloudflare-tunnel--access).
+
+Set the router's timeout to at least `MAX_WAIT_SECONDS` plus the longest run
+you expect, or the router will give up on jobs that are still queued.
+
+## Front doors
+
+The gateway listens on `127.0.0.1` only. A front door is a second container
+in the same Compose project that brings traffic from outside to it. You choose
+one with `COMPOSE_PROFILES` in `.env` (setup does this for you).
+
+| Front door | `COMPOSE_PROFILES` | Reachable from | What filters traffic before it reaches your machine | Choose it when |
+|---|---|---|---|---|
+| None | empty | This machine only | Nothing is exposed | Callers run on the same machine, or you will add your own proxy. |
+| Tailscale Serve | `tailscale` | Devices on your tailnet | Tailscale: only your tailnet's devices can connect | Your callers are your own devices or servers. The usual choice. |
+| Tailscale Funnel | `tailscale` and `TS_FUNNEL=true` | The public internet | Nothing: every request reaches the gateway, which checks the key | A caller cannot join your tailnet (for example a hosted service) and you accept a public endpoint. |
+| Cloudflare Tunnel + Access | `cloudflare` | The public internet, filtered | Cloudflare Access: requests without a valid service token are refused at Cloudflare | You need public reach but want requests filtered before they reach the machine. |
+
+Security trade-off in one line: with Funnel the gateway key is the only
+protection, so anyone who finds the URL can make the gateway check keys and
+return 401s; with Cloudflare Access, unauthenticated requests never reach your
+machine, at the cost of a Cloudflare account, a domain on Cloudflare and two
+extra headers on every call. In every case the gateway still checks its own
+key.
+
+### Tailscale Serve
+
+1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates.
+2. Create an auth key (Settings, Keys). A reusable or one-off key both work;
+   the node's state is kept in `state/tailscale/`, so the key is needed only
+   for the first login. Tagging the key (for example `tag:infer-butler`) keeps
+   the node independent of your user account.
+3. Run `./setup --front-door tailscale --ts-authkey-file PATH`, or choose
+   `tailscale` when asked.
+
+The node joins your tailnet as `TS_HOSTNAME` (default `infer-butler`) and the
+base URL is `https://infer-butler.<your-tailnet>.ts.net/v1`. Setup prints the
+exact URL once the node is up.
+
+The container uses userspace networking: it needs no `/dev/net/tun`, no
+`NET_ADMIN` and changes no host routes, and it runs alongside a Tailscale
+client already installed on the host.
+
+### Tailscale Funnel
+
+As Serve, plus:
+
+1. Allow Funnel for the node in your tailnet policy file (the `funnel` node
+   attribute).
+2. Set `TS_FUNNEL=true` (or `./setup --funnel`). `TS_HTTPS_PORT` must be 443,
+   8443 or 10000.
+
+The URL is the same as with Serve, now reachable from anywhere. Funnel requests
+carry no Tailscale identity, so the gateway key is the only check on them. Make keys for
+public callers with tight limits (`--models`, `--rpm`).
+
+### Cloudflare Tunnel + Access
+
+1. In the Cloudflare dashboard (Zero Trust, Networks, Tunnels), create a
+   tunnel and copy its token.
+2. Add a public hostname to the tunnel, for example `llm.example.com`, with
+   service `http://127.0.0.1:8642` (your `GATEWAY_PORT`).
+3. In Zero Trust, Access, create a self-hosted application for that hostname
+   with a Service Auth policy, and create a service token for each caller.
+4. Run `./setup --front-door cloudflare --cf-token-file PATH --cf-hostname llm.example.com`.
+
+Callers send the Access service token as two extra headers, plus the gateway
+key as usual:
+
+```python
+client = OpenAI(
+    base_url="https://llm.example.com/v1",
+    api_key=os.environ["INFER_BUTLER_KEY"],
+    default_headers={
+        "CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
+        "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"],
+    },
+)
+```
+
+Cloudflare closes a request that sends no response within 125 seconds (its
+default proxy read timeout).
+A job that waits in the queue sends nothing until it starts, so for long waits
+or long non-streaming runs use [`POST /v1/jobs`](#post-v1jobs) and collect the
+result later.
+
+## Managing keys
+
+Each caller gets its own key. Keys are stored in `state/keys.json` as SHA-256
+hashes; the key itself is shown once, when it is made, and cannot be shown
+again. Changes take effect without a restart.
+
+```sh
+./butler keys add laptop                                   # all models, no limit
+./butler keys add ci --models gemma3:4b,qwen3:8b --rpm 30  # two models, 30 requests a minute
+./butler keys add batch --priority -1                      # runs after other keys' jobs
+./butler keys list                                         # names, prefixes, limits; never keys
+./butler keys revoke laptop
+```
+
+`./butler` runs `docker compose exec gateway infer-butler ...`, so the gateway
+must be running.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--models a,b` | `*` (all) | Model names (including aliases and recipes) the key may use. Others get 403. |
+| `--rpm N` | `DEFAULT_RPM` | Requests per minute for this key. `0`: no limit. Over the limit: 429. |
+| `--priority N` | `0` | Higher numbers are taken from the queue first. Equal priorities run in arrival order. A running job is never interrupted. |
+
+Lost a key? Revoke it and add a new one. Keys look like `ibk_` followed by 43
+random characters; `keys list` shows the first eight characters so you can
+tell them apart.
+
+## Configuration reference
+
+### Files
+
+| Path | Tracked | What it holds |
+|---|---|---|
+| `.env.example` | yes | Every setting, with defaults and comments. |
+| `.env` | no | This machine's settings. Written by setup from `.env.example`. |
+| `config/config.example.toml` | yes | Example of the optional model configuration. |
+| `config/config.toml` | no | Optional: backends, models, aliases and recipes. |
+| `state/keys.json` | no | Caller keys as hashes. Mode 600. |
+| `state/tailscale/` | no | Tailscale node state and the generated `serve.json`. |
+| `secrets/ts-authkey`, `secrets/cf-tunnel-token` | no | Front-door credentials. Mode 600. Passed to containers as Compose secrets, not environment variables. |
+
+### `.env`
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `COMPOSE_PROFILES` | empty | Front door: empty (none), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
+| `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). |
+| `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
+| `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`. Ignored when `config.toml` has `[[backends]]`. |
+| `BACKEND_API_KEY` | empty | Key sent to the backend, if it needs one. |
+| `BACKEND_TIMEOUT_SECONDS` | `900` | Longest one backend call may run before 504. |
+| `MAX_CONCURRENCY` | `1` | Jobs run at once on each backend (unless `config.toml` sets `concurrency`). |
+| `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
+| `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
+| `MAX_BODY_MB` | `20` | Largest request body, in MiB. Beyond this: 413. |
+| `DEFAULT_RPM` | `0` | Requests per minute for keys without their own `rpm`. `0`: no limit. |
+| `JOB_TTL_SECONDS` | `3600` | How long a finished `/v1/jobs` result is kept. |
+| `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`. |
+| `LOG_FORMAT` | `text` | `text` or `json`. |
+| `TS_HOSTNAME` | `infer-butler` | Tailscale node name. |
+| `TS_FUNNEL` | `false` | `true`: Tailscale Funnel (public). `false`: Serve (tailnet only). |
+| `TS_HTTPS_PORT` | `443` | HTTPS port on the tailnet. Funnel allows 443, 8443 or 10000. |
+| `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
+
+After changing `.env`, apply it with `docker compose up -d`. If you change
+`GATEWAY_PORT`, `TS_HTTPS_PORT` or `TS_FUNNEL`, rerun `./setup --no-start` first
+so it regenerates `state/tailscale/serve.json`.
+
+### `config.toml`
+
+Optional. Without it the gateway has one backend (`BACKEND_URL`) and offers
+every model that backend lists, under the backend's own names. Copy
+`config/config.example.toml` to `config/config.toml` to start.
+
+`[[backends]]`, one per model server:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Name used by `[[models]]` and in logs and `/status`. |
+| `url` | yes | OpenAI-compatible base URL, including `/v1`. |
+| `concurrency` | no | Jobs run at once on this backend. Default `MAX_CONCURRENCY`. |
+| `api_key_env` | no | Name of a `.env` variable holding the backend's key. |
+
+`[[models]]`, one per model name callers may use:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Name callers send as `model`. |
+| `backend` | yes | A `[[backends]]` name. |
+| `backend_model` | no | Name the backend knows. Default: `name`. |
+| `aliases` | no | Other names for the same model. |
+
+If a backend has no `[[models]]` entries, every model it lists is offered
+under its own name.
+
+`[[recipes]]`, a model name that fills in part of the request:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | Name callers send as `model`. |
+| `model` | yes | A `[[models]]` name or alias. |
+| `system_prompt` | no | Added as the first message. |
+| `schema` or `schema_file` | no | JSON schema, inline or as a path relative to `config/`. Sent as `response_format` `json_schema`, replacing any `response_format` from the caller. |
+
+### `state/keys.json`
+
+Written by `./setup` and `./butler keys`. You should not need to edit it; if
+you do, the gateway rereads it on change and keeps the last valid copy if the
+new one does not parse.
+
+```json
+{
+  "version": 1,
+  "keys": [
+    {
+      "name": "laptop",
+      "sha256": "<hex SHA-256 of the whole key>",
+      "prefix": "ibk_3q0V",
+      "models": ["*"],
+      "rpm": 0,
+      "priority": 0,
+      "created": "2026-01-01T00:00:00Z"
+    }
+  ]
+}
+```
+
+## API reference
+
+All endpoints except `/health` need `Authorization: Bearer <key>`.
+Every response carries `X-Request-Id`; responses to queued work also carry
+`X-Queue-Wait-Ms`, the time the job waited for its turn.
+
+| Method and path | Key | Purpose |
+|---|---|---|
+| `POST /v1/chat/completions` | yes | OpenAI chat completions, streaming or not. |
+| `GET /v1/models` | yes | Models this key may use. |
+| `POST /v1/jobs` | yes | Submit a chat completion to run in the background. |
+| `GET /v1/jobs/{id}` | yes | Status and result of a background job. |
+| `GET /status` | yes | Queue, backends and lock state. |
+| `GET /health` | no | Liveness. |
+
+Other `/v1/...` paths return 404 `not_found`.
+`GET /v1/models`, `GET /v1/jobs/{id}`, `/status` and `/health` never wait in
+the queue.
+
+### `POST /v1/chat/completions`
+
+Request and response follow the OpenAI chat completions API. The gateway
+checks the key and model, waits for a slot, then forwards the body unchanged
+except for:
+
+- `model`, replaced by the backend's model name when `config.toml` maps it;
+- for a recipe, the system prompt and `response_format` it defines.
+
+The backend's response (status, body and, when `stream` is true, the
+server-sent events) is returned unchanged. Errors the backend returns, such as
+400 for a bad parameter, are passed through with their status.
+
+A streaming request holds its slot until the stream ends or the caller
+disconnects. Nothing is sent while the request waits in the queue.
+
+### `GET /v1/models`
+
+```json
+{
+  "object": "list",
+  "data": [
+    {"id": "gemma3:4b", "object": "model", "created": 1767225600, "owned_by": "ollama"}
+  ]
+}
+```
+
+Lists the models, aliases and recipes the key may use. `owned_by` is the
+backend name.
+
+### `POST /v1/jobs`
+
+Body: a chat completions request. `stream` must be absent or false.
+Response `202 Accepted`, with `Location: /v1/jobs/{id}`:
+
+```json
+{"id": "job_8fK2...", "object": "job", "status": "queued", "created": 1767225600, "model": "gemma3:4b"}
+```
+
+The job counts towards `MAX_QUEUE` and `MAX_WAIT_SECONDS` like any other.
+
+### `GET /v1/jobs/{id}`
+
+```json
+{
+  "id": "job_8fK2...",
+  "object": "job",
+  "status": "succeeded",
+  "created": 1767225600,
+  "started": 1767225640,
+  "finished": 1767225702,
+  "model": "gemma3:4b",
+  "result": { "id": "chatcmpl-...", "object": "chat.completion", "choices": [ ... ], "usage": { ... } },
+  "error": null
+}
+```
+
+`status` is `queued`, `running`, `succeeded` or `failed`. When `failed`,
+`result` is null and `error` holds an [error object](#errors) with an extra
+`status` field giving the HTTP status the request would have had. Only the key
+that submitted a job can read it; other keys get 404. Results are kept in
+memory for `JOB_TTL_SECONDS` after the job finishes and are lost if the gateway
+restarts; after that the job returns 404 `job_not_found`. Poll every few
+seconds.
+
+### `GET /status`
+
+```json
+{
+  "busy": true,
+  "queue": {"length": 3, "max": 32},
+  "backends": [
+    {"name": "ollama", "up": true, "running": 1, "concurrency": 1}
+  ],
+  "lock": {"enabled": true, "held_elsewhere": false}
+}
+```
+
+`up` is the result of the gateway's last `GET /models` on the backend, checked
+every 30 seconds. `held_elsewhere` is true when another program holds the lock
+file. The response contains no prompts and no other callers' key names.
+
+### `GET /health`
+
+`200 {"status": "ok"}` while the gateway process is serving. It does not check
+backends, so a stopped backend does not take the front door down; use
+`/status` for that.
+
+### Errors
+
+Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
+
+```json
+{
+  "error": {
+    "message": "Model 'qwen3:8b' is not allowed for this key.",
+    "type": "permission_error",
+    "param": "model",
+    "code": "model_not_allowed"
+  }
+}
+```
+
+| Status | `type` | `code` | When | `Retry-After` |
+|---|---|---|---|---|
+| 400 | `invalid_request_error` | `invalid_request` | Body is not valid JSON, `model` is missing, or `stream` is true on `/v1/jobs`. | no |
+| 401 | `invalid_request_error` | `invalid_api_key` | Key missing, unknown or revoked. | no |
+| 403 | `permission_error` | `model_not_allowed` | The key may not use this model. | no |
+| 404 | `invalid_request_error` | `model_not_found` | No backend offers this model. | no |
+| 404 | `invalid_request_error` | `job_not_found` | Unknown, expired or another key's job. | no |
+| 404 | `invalid_request_error` | `not_found` | Unknown path. | no |
+| 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`. | no |
+| 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
+| 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
+| 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting. | yes |
+| 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
+| 504 | `server_error` | `backend_timeout` | The backend took longer than `BACKEND_TIMEOUT_SECONDS`. | no |
+
+`Retry-After` is in seconds: for 429, until the key's window has room; for 502
+and 503, an estimate from recent run times.
+
+## Queue, lock file and limits
+
+### Queue
+
+Each backend has `concurrency` slots (default 1). A request that finds every
+slot busy waits in the queue instead of being rejected. When a slot frees, the
+waiting job with the highest key priority goes next; equal priorities go in
+arrival order. A job leaves the queue with 503 if `MAX_QUEUE` jobs are already
+waiting when it arrives (`queue_full`) or if it waits longer than
+`MAX_WAIT_SECONDS` (`queue_timeout`). A caller that disconnects while waiting
+loses its place; a caller that disconnects while running frees the slot and
+the gateway closes its backend request.
+
+The queue lives in memory. Restarting the gateway drops waiting jobs and
+unfinished `/v1/jobs`.
+
+### Lock file
+
+Set `LOCK_FILE` to an absolute host path, such as `/var/lock/infer.lock`, and
+every job holds an exclusive `flock` on that file while it runs. Any other
+program can take the same lock to have the hardware to itself: running jobs
+finish, new ones wait until the lock is released, and waiting counts towards
+`MAX_WAIT_SECONDS`.
+
+```sh
+# Run a benchmark with the gateway paused. flock waits for the running job to finish.
+flock /var/lock/infer.lock ./run-benchmark.sh
+```
+
+The lock is advisory: only programs that take it are kept out. The file must
+exist before the gateway starts (setup creates it), and the gateway's user
+must be able to open it. Compose mounts it into the container, so host and
+container share one lock.
+
+### Limits
+
+| Limit | Setting | Result |
+|---|---|---|
+| Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
+| Request body size | `MAX_BODY_MB` | 413 |
+| Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
+| Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
+| Time running | `BACKEND_TIMEOUT_SECONDS` | 504 |
+| Jobs running per backend | `concurrency`, `MAX_CONCURRENCY` | the queue |
+
+Rate limits count requests over a sliding 60-second window, kept in memory.
+
+## Logs
+
+```sh
+docker compose logs -f gateway
+```
+
+One line per request, with time, request id, key name, model, backend, status,
+whether it streamed, queue wait, run time, request and response sizes, and
+token counts when the backend reports them:
+
+```text
+2026-01-01T12:00:05Z info request id=req_5Tg1 key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
+```
+
+Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
+`LOG_FORMAT=json` gives the same fields as one JSON object per line.
+
+## Troubleshooting
+
+| Symptom | Likely cause and fix |
+|---|---|
+| Setup says no backend was found | Start the model server first, or pass `--backend URL`. Check with `curl http://127.0.0.1:11434/v1/models`. |
+| 502 `backend_unavailable` | The backend is down or on another address. The gateway uses host networking, so `127.0.0.1` means this machine. If the backend runs in its own container, publish its port on the host. |
+| 401 on every call | The header must be `Authorization: Bearer ibk_...`. Check the key's prefix with `./butler keys list`. |
+| 403 `model_not_allowed` | The key was made with `--models`. Make a new key or use an allowed model. |
+| 404 `model_not_found` | Use a name from `GET /v1/models`. Without `config.toml` the names are the backend's own (for Ollama, `gemma3:4b`, not `gemma3`). |
+| 503 `queue_timeout` while nothing seems to run | Another program may hold `LOCK_FILE`: `lslocks \| grep <file>`. Otherwise raise `MAX_WAIT_SECONDS` or lower the load. |
+| Cloudflare returns 524 after about two minutes | The job waited or ran too long without sending data. Use `stream: true` or `POST /v1/jobs`. |
+| Cloudflare returns 403 or a login page | The Access service token headers are missing or wrong. |
+| The Tailscale URL does not resolve | Check `docker compose logs tailscale`. MagicDNS and HTTPS certificates must be on; a new name can take a few minutes to resolve. |
+| Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`. |
+| `docker compose up` says port 8642 is in use | Change `GATEWAY_PORT` in `.env` and rerun `./setup --no-start`. |
+| Not on Linux | `network_mode: host` is a Linux feature; Docker Desktop's support differs by version. Running on Linux is the tested path. |
+
+## How it compares
+
+Routers such as NVIDIA NeMo Switchyard and LiteLLM choose which model or
+provider to call; infer-butler is one OpenAI-compatible provider behind them.
+llama-swap starts and swaps model servers itself, and can also proxy to
+servers it does not launch. Each part of infer-butler exists in some other
+tool. What no tool we found offers together is: a wait queue with per-key
+priority and a wait limit in front of any OpenAI-compatible backend it does
+not launch; an optional host lock file shared with other programs; a hashed
+keys file; and a Tailscale or Cloudflare front door chosen in `.env`.
+
+The full, sourced comparison is in [docs/landscape.md](docs/landscape.md),
+including [what only infer-butler does](docs/landscape.md#what-only-infer-butler-does)
+and [what it leaves to others](docs/landscape.md#what-we-deliberately-leave-to-others).
+
+### What it does not do
+
+- Choose between models per request, or fail over between providers.
+- Download, convert or manage model files, or start model servers.
+- Billing, spend tracking, user accounts or a web UI.
+- Persist the queue or job results across restarts.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -1,0 +1,621 @@
+#!/usr/bin/env bash
+# infer-butler setup: checks, backend detection, front door, .env, first key,
+# start, health check, test call. Safe to rerun. See README.md, "Quick start".
+#
+# Run ./setup --help for the flags.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: ./setup [options]
+
+Sets up infer-butler on this machine. Interactive by default; with --yes it
+asks nothing and uses flags and defaults. Safe to rerun: an existing .env and
+existing caller keys are kept unless --force is given.
+
+Options:
+  --yes                    Do not ask; use flags and defaults.
+  --backend URL            OpenAI-compatible backend base URL, for example
+                           http://127.0.0.1:11434/v1. Default: detected.
+  --front-door NAME        none, tailscale or cloudflare. Default: none.
+  --ts-authkey-file PATH   File holding a Tailscale auth key.
+  --funnel                 Use Tailscale Funnel (public) instead of Serve.
+                           Implies --front-door tailscale.
+  --cf-token-file PATH     File holding a Cloudflare Tunnel token.
+  --cf-hostname NAME       Public hostname of the tunnel (for the summary).
+  --lock-file PATH         Absolute host path of a lock file to hold per job.
+  --key-name NAME          Name of the first caller key. Default: default.
+  --force                  Rewrite .env and replace the keys file (both are
+                           backed up first).
+  --no-start               Write files but do not start containers.
+  --dry-run                Show what would be done; change nothing.
+  -h, --help               Show this help.
+EOF
+}
+
+# --- Output helpers ---------------------------------------------------------
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n== %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+dry()  { printf '[dry-run] would %s\n' "$*"; }
+
+# --- Flags ------------------------------------------------------------------
+
+YES=0
+FORCE=0
+NO_START=0
+DRY_RUN=0
+FUNNEL=0
+BACKEND=""
+FRONT_DOOR=""
+TS_AUTHKEY_FILE=""
+CF_TOKEN_FILE=""
+CF_HOSTNAME_FLAG=""
+LOCK_FILE_FLAG=""
+KEY_NAME="default"
+
+need_arg() { [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"; }
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --yes|-y) YES=1 ;;
+    --force) FORCE=1 ;;
+    --no-start) NO_START=1 ;;
+    --dry-run) DRY_RUN=1 ;;
+    --funnel) FUNNEL=1 ;;
+    --backend) need_arg "$@"; BACKEND=$2; shift ;;
+    --front-door) need_arg "$@"; FRONT_DOOR=$2; shift ;;
+    --ts-authkey-file) need_arg "$@"; TS_AUTHKEY_FILE=$2; shift ;;
+    --cf-token-file) need_arg "$@"; CF_TOKEN_FILE=$2; shift ;;
+    --cf-hostname) need_arg "$@"; CF_HOSTNAME_FLAG=$2; shift ;;
+    --lock-file) need_arg "$@"; LOCK_FILE_FLAG=$2; shift ;;
+    --key-name) need_arg "$@"; KEY_NAME=$2; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown option: $1" ;;
+  esac
+  shift
+done
+
+case "$FRONT_DOOR" in
+  ""|none|tailscale|cloudflare) ;;
+  *) die "--front-door must be none, tailscale or cloudflare" ;;
+esac
+if [ "$FUNNEL" -eq 1 ]; then
+  case "$FRONT_DOOR" in
+    ""|tailscale) FRONT_DOOR=tailscale ;;
+    *) die "--funnel needs --front-door tailscale" ;;
+  esac
+fi
+case "$KEY_NAME" in
+  *[!A-Za-z0-9._-]*) die "--key-name may contain only letters, digits, '.', '_' and '-'" ;;
+esac
+if [ -n "$LOCK_FILE_FLAG" ]; then
+  case "$LOCK_FILE_FLAG" in /*) ;; *) die "--lock-file must be an absolute path" ;; esac
+fi
+
+INTERACTIVE=0
+if [ "$YES" -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+  INTERACTIVE=1
+fi
+
+# Run from the repository root, wherever the script is called from.
+cd "$(dirname "$0")"
+ROOT=$(pwd)
+
+ENV_FILE=.env
+KEYS_FILE=state/keys.json
+TS_SECRET=secrets/ts-authkey
+CF_SECRET=secrets/cf-tunnel-token
+STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+
+# --- Prompt helpers ---------------------------------------------------------
+
+# ask VAR "Question" "default"
+ask() {
+  local reply
+  printf '%s [%s]: ' "$2" "$3"
+  IFS= read -r reply || reply=""
+  printf -v "$1" '%s' "${reply:-$3}"
+}
+
+# ask_secret VAR "Question": reads without echo.
+ask_secret() {
+  local reply
+  printf '%s (input hidden): ' "$2"
+  IFS= read -rs reply || reply=""
+  printf '\n'
+  printf -v "$1" '%s' "$reply"
+}
+
+# --- .env helpers -----------------------------------------------------------
+
+# get_env FILE KEY: print the value of KEY in FILE, without sourcing it.
+get_env() {
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1
+}
+
+# set_env FILE KEY VALUE: replace or append KEY=VALUE.
+set_env() {
+  local tmp
+  tmp=$(mktemp "$1.XXXXXX")
+  K=$2 V=$3 awk '
+    BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+    index($0, k "=") == 1 { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }
+  ' "$1" > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$1"
+}
+
+# --- Other helpers ----------------------------------------------------------
+
+sha256_hex() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | cut -d' ' -f1
+  else
+    shasum -a 256 | cut -d' ' -f1
+  fi
+}
+
+new_key() {
+  printf 'ibk_%s' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+}
+
+# list_models URL: print model ids from GET URL/models, one per line.
+# Read-only: listing models does not load them.
+list_models() {
+  curl -fsS -m 3 "$1/models" 2>/dev/null \
+    | grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' \
+    | sed 's/.*"\([^"]*\)"$/\1/' || true
+}
+
+normalise_backend() {
+  local url=${1%/}
+  case "$url" in
+    http://*|https://*) ;;
+    *) die "backend URL must start with http:// or https://: $url" ;;
+  esac
+  case "$url" in
+    */v1) ;;
+    *) url="$url/v1" ;;
+  esac
+  printf '%s' "$url"
+}
+
+# copy_secret SRC DEST
+copy_secret() {
+  [ -f "$1" ] && [ -s "$1" ] || die "secret file is missing or empty: $1"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry "copy $1 to $2 (mode 600)"
+    return
+  fi
+  mkdir -p secrets
+  chmod 700 secrets
+  (umask 077 && tr -d '\r\n' < "$1" > "$2")
+  chmod 600 "$2"
+}
+
+# write_secret VALUE DEST
+write_secret() {
+  [ -n "$1" ] || die "no value given for $2"
+  mkdir -p secrets
+  chmod 700 secrets
+  (umask 077 && printf '%s' "$1" > "$2")
+  chmod 600 "$2"
+}
+
+# --- 1. Checks --------------------------------------------------------------
+
+step "Checking prerequisites"
+
+command -v curl >/dev/null 2>&1 || die "curl is required"
+DOCKER_OK=1
+if ! command -v docker >/dev/null 2>&1; then
+  DOCKER_OK=0
+  warn "docker is not installed: https://docs.docker.com/engine/install/"
+elif ! docker compose version >/dev/null 2>&1; then
+  DOCKER_OK=0
+  warn "Docker Compose v2 ('docker compose') is not available"
+elif ! docker info >/dev/null 2>&1; then
+  DOCKER_OK=0
+  warn "the Docker daemon is not running, or this user may not use it"
+fi
+if [ "$DOCKER_OK" -eq 0 ] && [ "$NO_START" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+  die "Docker is needed to start infer-butler (or rerun with --no-start)"
+fi
+[ "$DOCKER_OK" -eq 1 ] && say "Docker and Compose: ok"
+case "$(uname -s)" in
+  Linux) ;;
+  *) warn "host networking is tested on Linux only; see README.md, Troubleshooting" ;;
+esac
+
+KEEP_ENV=0
+if [ -f "$ENV_FILE" ] && [ "$FORCE" -eq 0 ]; then
+  KEEP_ENV=1
+  say "Existing .env found: keeping it (use --force to rewrite it)."
+  if [ -n "$BACKEND$FRONT_DOOR$LOCK_FILE_FLAG$CF_HOSTNAME_FLAG" ]; then
+    warn "flags that change .env are ignored because .env is kept"
+  fi
+fi
+
+# --- 2. Backend -------------------------------------------------------------
+
+step "Finding a backend"
+
+if [ "$KEEP_ENV" -eq 1 ]; then
+  BACKEND_URL=$(get_env "$ENV_FILE" BACKEND_URL)
+elif [ -n "$BACKEND" ]; then
+  BACKEND_URL=$(normalise_backend "$BACKEND")
+else
+  BACKEND_URL=""
+  found=""
+  for candidate in http://127.0.0.1:11434/v1 http://127.0.0.1:8080/v1; do
+    if curl -fsS -m 3 -o /dev/null "$candidate/models" 2>/dev/null; then
+      say "Found an OpenAI-compatible server at $candidate"
+      found="$found $candidate"
+    fi
+  done
+  # Word splitting is intended: one URL per word.
+  # shellcheck disable=SC2086
+  set -- $found
+  if [ "$#" -eq 0 ]; then
+    warn "no backend found on 127.0.0.1:11434 (Ollama) or 127.0.0.1:8080 (llama-server)"
+    BACKEND_URL=http://127.0.0.1:11434/v1
+    if [ "$INTERACTIVE" -eq 1 ]; then
+      ask BACKEND_URL "Backend base URL" "$BACKEND_URL"
+      BACKEND_URL=$(normalise_backend "$BACKEND_URL")
+    else
+      say "Using $BACKEND_URL; start the backend before calling the gateway."
+    fi
+  elif [ "$#" -eq 1 ] || [ "$INTERACTIVE" -eq 0 ]; then
+    BACKEND_URL=$1
+  else
+    ask BACKEND_URL "Several backends found; which one" "$1"
+    BACKEND_URL=$(normalise_backend "$BACKEND_URL")
+  fi
+fi
+
+MODELS=$(list_models "$BACKEND_URL")
+if [ -n "$MODELS" ]; then
+  say "Backend $BACKEND_URL lists these models:"
+  printf '%s\n' "$MODELS" | sed 's/^/  /'
+else
+  warn "backend $BACKEND_URL did not answer GET /models, or lists no models"
+fi
+
+# --- 3. Front door ----------------------------------------------------------
+
+step "Choosing a front door"
+
+if [ "$KEEP_ENV" -eq 1 ]; then
+  FRONT_DOOR=$(get_env "$ENV_FILE" COMPOSE_PROFILES)
+  [ -n "$FRONT_DOOR" ] || FRONT_DOOR=none
+  [ "$(get_env "$ENV_FILE" TS_FUNNEL)" = true ] && FUNNEL=1
+elif [ -z "$FRONT_DOOR" ]; then
+  FRONT_DOOR=none
+  if [ "$INTERACTIVE" -eq 1 ]; then
+    say "  none        local only (this machine)"
+    say "  tailscale   your tailnet (Serve), or the internet (Funnel)"
+    say "  cloudflare  the internet through Cloudflare Tunnel and Access"
+    say "See README.md, \"Front doors\", for the trade-offs."
+    ask FRONT_DOOR "Front door" none
+    case "$FRONT_DOOR" in
+      none|tailscale|cloudflare) ;;
+      *) die "front door must be none, tailscale or cloudflare" ;;
+    esac
+    if [ "$FRONT_DOOR" = tailscale ] && [ "$FUNNEL" -eq 0 ]; then
+      answer=no
+      ask answer "Expose to the public internet with Funnel? (yes/no)" no
+      [ "$answer" = yes ] && FUNNEL=1
+    fi
+  fi
+fi
+case "$FRONT_DOOR" in
+  none|tailscale|cloudflare) ;;
+  *) die "COMPOSE_PROFILES in .env must be empty, tailscale or cloudflare, not: $FRONT_DOOR" ;;
+esac
+say "Front door: $FRONT_DOOR$([ "$FUNNEL" -eq 1 ] && printf ' (Funnel, public)')"
+
+CF_HOSTNAME=$(get_env "$ENV_FILE" CF_HOSTNAME)
+[ "$KEEP_ENV" -eq 0 ] && CF_HOSTNAME=$CF_HOSTNAME_FLAG
+
+if [ "$FRONT_DOOR" = tailscale ]; then
+  if [ -n "$TS_AUTHKEY_FILE" ]; then
+    copy_secret "$TS_AUTHKEY_FILE" "$TS_SECRET"
+  elif [ -s "$TS_SECRET" ]; then
+    say "Keeping the Tailscale auth key in $TS_SECRET"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    dry "ask for a Tailscale auth key and save it to $TS_SECRET (mode 600)"
+  elif [ "$INTERACTIVE" -eq 1 ]; then
+    say "Create an auth key at https://login.tailscale.com/admin/settings/keys"
+    ts_key=""
+    ask_secret ts_key "Tailscale auth key"
+    write_secret "$ts_key" "$TS_SECRET"
+    unset ts_key
+  else
+    die "the tailscale front door needs --ts-authkey-file (or an existing $TS_SECRET)"
+  fi
+fi
+
+if [ "$FRONT_DOOR" = cloudflare ]; then
+  if [ -n "$CF_TOKEN_FILE" ]; then
+    copy_secret "$CF_TOKEN_FILE" "$CF_SECRET"
+  elif [ -s "$CF_SECRET" ]; then
+    say "Keeping the Cloudflare Tunnel token in $CF_SECRET"
+  elif [ "$DRY_RUN" -eq 1 ]; then
+    dry "ask for a Cloudflare Tunnel token and save it to $CF_SECRET (mode 600)"
+  elif [ "$INTERACTIVE" -eq 1 ]; then
+    say "Create a tunnel in the Cloudflare dashboard (Zero Trust, Networks, Tunnels)"
+    cf_token=""
+    ask_secret cf_token "Cloudflare Tunnel token"
+    write_secret "$cf_token" "$CF_SECRET"
+    unset cf_token
+  else
+    die "the cloudflare front door needs --cf-token-file (or an existing $CF_SECRET)"
+  fi
+  if [ "$KEEP_ENV" -eq 0 ] && [ -z "$CF_HOSTNAME" ] && [ "$INTERACTIVE" -eq 1 ]; then
+    ask CF_HOSTNAME "Public hostname routed to the tunnel (blank to skip)" ""
+  fi
+fi
+
+# --- 3b. Write .env ---------------------------------------------------------
+
+step "Writing .env"
+
+if [ "$KEEP_ENV" -eq 1 ]; then
+  say "Kept the existing .env."
+elif [ "$DRY_RUN" -eq 1 ]; then
+  [ -f "$ENV_FILE" ] && dry "back up .env to .env.bak.$STAMP"
+  dry "write .env from .env.example with:"
+  say "  COMPOSE_PROFILES=$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
+  say "  BACKEND_URL=$BACKEND_URL"
+  say "  TS_FUNNEL=$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
+  [ -n "$LOCK_FILE_FLAG" ] && say "  LOCK_FILE=$LOCK_FILE_FLAG"
+  [ -n "$CF_HOSTNAME" ] && say "  CF_HOSTNAME=$CF_HOSTNAME"
+else
+  [ -f .env.example ] || die ".env.example is missing; run setup from a full checkout"
+  if [ -f "$ENV_FILE" ]; then
+    cp -p "$ENV_FILE" ".env.bak.$STAMP"
+    chmod 600 ".env.bak.$STAMP"
+    say "Backed up the old .env to .env.bak.$STAMP"
+  fi
+  (umask 077 && cp .env.example "$ENV_FILE.new")
+  chmod 600 "$ENV_FILE.new"
+  set_env "$ENV_FILE.new" COMPOSE_PROFILES "$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
+  set_env "$ENV_FILE.new" BACKEND_URL "$BACKEND_URL"
+  set_env "$ENV_FILE.new" TS_FUNNEL "$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
+  [ -n "$LOCK_FILE_FLAG" ] && set_env "$ENV_FILE.new" LOCK_FILE "$LOCK_FILE_FLAG"
+  [ -n "$CF_HOSTNAME" ] && set_env "$ENV_FILE.new" CF_HOSTNAME "$CF_HOSTNAME"
+  mv "$ENV_FILE.new" "$ENV_FILE"
+  say "Wrote .env"
+fi
+
+# Values used below come from .env when it exists, else from defaults.
+envval() {
+  local v
+  v=$(get_env "$ENV_FILE" "$1")
+  [ -n "$v" ] || v=$(get_env .env.example "$1")
+  printf '%s' "${v:-$2}"
+}
+GATEWAY_PORT=$(envval GATEWAY_PORT 8642)
+TS_HTTPS_PORT=$(envval TS_HTTPS_PORT 443)
+TS_HOSTNAME=$(envval TS_HOSTNAME infer-butler)
+LOCK_FILE=$(get_env "$ENV_FILE" LOCK_FILE)
+[ "$DRY_RUN" -eq 1 ] && [ "$KEEP_ENV" -eq 0 ] && LOCK_FILE=$LOCK_FILE_FLAG
+
+if [ "$FUNNEL" -eq 1 ]; then
+  case "$TS_HTTPS_PORT" in
+    443|8443|10000) ;;
+    *) die "Funnel allows only TS_HTTPS_PORT 443, 8443 or 10000, not $TS_HTTPS_PORT" ;;
+  esac
+fi
+
+# --- 3c. State folder and generated files ----------------------------------
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  dry "create state/ (mode 700) and state/lock.unused"
+  [ "$FRONT_DOOR" = tailscale ] && dry "write state/tailscale/serve.json (proxy to 127.0.0.1:$GATEWAY_PORT)"
+  [ -n "$LOCK_FILE" ] && [ ! -e "$LOCK_FILE" ] && dry "create the lock file $LOCK_FILE"
+else
+  mkdir -p state
+  chmod 700 state
+  [ -e state/lock.unused ] || : > state/lock.unused
+  if [ "$FRONT_DOOR" = tailscale ]; then
+    mkdir -p state/tailscale
+    chmod 700 state/tailscale
+    allow=false
+    [ "$FUNNEL" -eq 1 ] && allow=true
+    # TS_CERT_DOMAIN is filled in by the tailscale container at start.
+    cat > state/tailscale/serve.json <<EOF
+{
+  "TCP": { "$TS_HTTPS_PORT": { "HTTPS": true } },
+  "Web": {
+    "\${TS_CERT_DOMAIN}:$TS_HTTPS_PORT": {
+      "Handlers": { "/": { "Proxy": "http://127.0.0.1:$GATEWAY_PORT" } }
+    }
+  },
+  "AllowFunnel": { "\${TS_CERT_DOMAIN}:$TS_HTTPS_PORT": $allow }
+}
+EOF
+  fi
+  if [ -n "$LOCK_FILE" ] && [ ! -e "$LOCK_FILE" ]; then
+    if : > "$LOCK_FILE" 2>/dev/null; then
+      say "Created the lock file $LOCK_FILE"
+    else
+      warn "could not create the lock file $LOCK_FILE; create it before starting"
+    fi
+  fi
+fi
+
+# --- 4. First caller key ----------------------------------------------------
+
+step "Caller keys"
+
+NEW_KEY=""
+has_keys=0
+if [ -s "$KEYS_FILE" ] && grep -q '"sha256"' "$KEYS_FILE"; then
+  has_keys=1
+fi
+
+if [ "$has_keys" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
+  say "Keeping the existing keys in $KEYS_FILE."
+  say "Add another with: ./butler keys add NAME"
+elif [ "$DRY_RUN" -eq 1 ]; then
+  [ "$has_keys" -eq 1 ] && dry "back up $KEYS_FILE to $KEYS_FILE.bak.$STAMP"
+  dry "create caller key '$KEY_NAME' in $KEYS_FILE (mode 600) and print it once"
+else
+  if [ -f "$KEYS_FILE" ]; then
+    cp -p "$KEYS_FILE" "$KEYS_FILE.bak.$STAMP"
+    chmod 600 "$KEYS_FILE.bak.$STAMP"
+    say "Backed up the old keys file to $KEYS_FILE.bak.$STAMP"
+  fi
+  NEW_KEY=$(new_key)
+  hash=$(printf '%s' "$NEW_KEY" | sha256_hex)
+  created=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  (umask 077 && cat > "$KEYS_FILE.new" <<EOF
+{
+  "version": 1,
+  "keys": [
+    {
+      "name": "$KEY_NAME",
+      "sha256": "$hash",
+      "prefix": "${NEW_KEY:0:8}",
+      "models": ["*"],
+      "rpm": 0,
+      "priority": 0,
+      "created": "$created"
+    }
+  ]
+}
+EOF
+  )
+  chmod 600 "$KEYS_FILE.new"
+  mv "$KEYS_FILE.new" "$KEYS_FILE"
+  say "Created caller key '$KEY_NAME' (shown once, at the end)."
+fi
+
+# --- 5. Start ---------------------------------------------------------------
+
+BASE_URL="http://127.0.0.1:$GATEWAY_PORT/v1"
+REMOTE_URL=""
+STARTED=0
+
+if [ "$NO_START" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
+  step "Starting"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    dry "run: docker compose up -d --build   (profile: $FRONT_DOOR)"
+  else
+    say "Not starting (--no-start). Start later with: docker compose up -d --build"
+  fi
+else
+  step "Starting"
+  docker compose config -q || die "docker compose rejected compose.yaml or .env"
+  docker compose up -d --build
+  STARTED=1
+
+  printf 'Waiting for %s/health ' "http://127.0.0.1:$GATEWAY_PORT"
+  healthy=0
+  for _ in $(seq 1 60); do
+    if curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/health" 2>/dev/null; then
+      healthy=1
+      break
+    fi
+    printf '.'
+    sleep 2
+  done
+  printf '\n'
+  [ "$healthy" -eq 1 ] || die "the gateway did not become healthy; see: docker compose logs gateway"
+  say "Gateway is healthy."
+
+  # --- 6. Test call ---------------------------------------------------------
+  if [ -n "$NEW_KEY" ]; then
+    # The key goes to curl on stdin, not on the command line.
+    if printf 'header = "Authorization: Bearer %s"\n' "$NEW_KEY" \
+        | curl -fsS -m 10 -o /dev/null -K - "$BASE_URL/models"; then
+      say "Test call GET /v1/models with the new key: ok"
+    else
+      warn "test call GET /v1/models failed; see: docker compose logs gateway"
+    fi
+  else
+    say "Test call skipped: setup does not know the existing keys."
+  fi
+
+  if [ "$FRONT_DOOR" = tailscale ]; then
+    dns=""
+    for _ in $(seq 1 15); do
+      dns=$(docker compose exec -T tailscale tailscale status --json 2>/dev/null \
+        | grep -o '"DNSName"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 \
+        | sed 's/.*"\([^"]*\)"$/\1/; s/\.$//') || true
+      [ -n "$dns" ] && break
+      sleep 2
+    done
+    if [ -n "$dns" ]; then
+      port_part=""
+      [ "$TS_HTTPS_PORT" = 443 ] || port_part=":$TS_HTTPS_PORT"
+      REMOTE_URL="https://$dns$port_part/v1"
+    fi
+  fi
+fi
+
+case "$FRONT_DOOR" in
+  tailscale)
+    [ -n "$REMOTE_URL" ] || REMOTE_URL="https://$TS_HOSTNAME.<your-tailnet>.ts.net/v1"
+    ;;
+  cloudflare)
+    if [ -n "$CF_HOSTNAME" ]; then REMOTE_URL="https://$CF_HOSTNAME/v1"; else REMOTE_URL="https://<your-tunnel-hostname>/v1"; fi
+    ;;
+esac
+
+# --- Summary ----------------------------------------------------------------
+
+step "Summary"
+
+[ "$DRY_RUN" -eq 1 ] && say "Dry run: nothing was changed."
+say "Local base URL:  $BASE_URL"
+if [ -n "$REMOTE_URL" ]; then
+  say "Remote base URL: $REMOTE_URL"
+fi
+case "$FRONT_DOOR" in
+  tailscale)
+    if [ "$FUNNEL" -eq 1 ]; then
+      say "Front door:      Tailscale Funnel (public internet; only the key protects it)"
+      say "                 Funnel must be allowed for this node in your tailnet policy."
+    else
+      say "Front door:      Tailscale Serve (your tailnet only)"
+    fi
+    ;;
+  cloudflare)
+    say "Front door:      Cloudflare Tunnel. Route the hostname to http://127.0.0.1:$GATEWAY_PORT"
+    say "                 and protect it with a Cloudflare Access application."
+    ;;
+  *) say "Front door:      none (this machine only)" ;;
+esac
+
+if [ -n "$NEW_KEY" ]; then
+  say ""
+  say "Caller key '$KEY_NAME' (shown once; store it now, it cannot be shown again):"
+  say ""
+  say "  $NEW_KEY"
+  say ""
+  say "Example:"
+  say "  curl $BASE_URL/chat/completions \\"
+  say "    -H \"Authorization: Bearer \$INFER_BUTLER_KEY\" \\"
+  say "    -H 'Content-Type: application/json' \\"
+  say "    -d '{\"model\": \"MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello\"}]}'"
+  if [ -n "$MODELS" ]; then
+    say "  where MODEL is one of: $(printf '%s\n' "$MODELS" | head -n 5 | tr '\n' ' ')$([ "$(printf '%s\n' "$MODELS" | wc -l)" -gt 5 ] && printf '...')"
+  fi
+fi
+
+if [ "$STARTED" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+  say ""
+  say "Start with: docker compose up -d --build"
+fi
+say ""
+say "Manage keys: ./butler keys list | add NAME | revoke NAME"
+say "More:        README.md ($ROOT/README.md)"

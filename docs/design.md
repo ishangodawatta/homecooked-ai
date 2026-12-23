@@ -25,13 +25,24 @@ Setup is one command; any OpenAI SDK works by changing `base_url`.
 
 ## What makes it different
 
-1. A queue in front of backends it does not launch: jobs wait their turn instead
-   of being rejected when the machine is busy.
+No single part is new; the combination is (see docs/landscape.md):
+
+1. One queue, with priority taken from the caller's key and a wait limit, in
+   front of backends it does not launch, across Ollama and llama-server alike.
+   Others reject with 429 when busy (llama-swap, LiteLLM) or queue for Ollama
+   only (ollama-queue-proxy).
 2. An optional lock file held around each job (`flock`), so other tools on the
-   machine (for example a benchmarking harness) can take the hardware for a while.
-3. Per-caller keys with no database: a hashed keys file.
-4. The front door (Tailscale Serve or Funnel, or a Cloudflare Tunnel) ships in
-   the same Compose project, chosen in `.env`.
+   machine (for example a benchmarking harness) can take the hardware for a
+   while. Not found elsewhere.
+3. The front door (Tailscale Serve or Funnel, or a Cloudflare Tunnel) ships in
+   the same Compose project, chosen in `.env`. Only Cloudflare-only or zrok
+   bundles were found elsewhere.
+4. Submit-and-collect jobs for chat completions, and logs that never hold
+   request content.
+
+Per-caller keys in a hashed file, with no database, are part of the package
+but not unique: llama-swap (`authFile`) and openziti/llm-gateway have them.
+Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 
 ## Components
 
@@ -48,11 +59,11 @@ Setup is one command; any OpenAI SDK works by changing `base_url`.
 
 ## Configuration
 
-- `.env`: machine-specific settings (backend URLs, front door, auth keys,
+- `.env`: machine-specific settings (backend URLs, front door via `COMPOSE_PROFILES`, auth keys,
   limits, lock file path). `.env.example` is tracked; `.env` is ignored.
-- `config.toml` (optional): models and backends, aliases, and recipes (a model
+- `config/config.toml` (optional): models and backends, aliases, and recipes (a model
   name that fills in a backend model, a system prompt and a JSON schema).
-- `keys.json`: per-caller keys stored as SHA-256 hashes, with per-key allowed
+- `state/keys.json`: per-caller keys stored as SHA-256 hashes, with per-key allowed
   models, rate limit and priority. Ignored by git.
 
 ## API
@@ -67,7 +78,7 @@ Setup is one command; any OpenAI SDK works by changing `base_url`.
     needed);
   - `POST /v1/jobs` and `GET /v1/jobs/{id}`: submit a chat completion and
     collect it later, for long jobs or callers behind short proxy timeouts
-    (Cloudflare drops responses after about 100 s).
+    (Cloudflare drops responses after 125 s; see docs/landscape.md).
 - Errors use the OpenAI error shape. 401 for a missing or bad key; 403 for a
   model the key may not use; 413 for too large a body; 429 for a per-key rate
   limit; 503 with `Retry-After` when the queue is full or the wait limit passes.
@@ -113,3 +124,13 @@ It is safe to rerun: it keeps the existing `.env` and keys unless asked.
 - `README.md` for users; `AGENTS.md` for agents (links into the README, no
   duplication), with `CLAUDE.md` as a symlink to it.
 - British English in prose. Plain ASCII in code output.
+
+## Later: other kinds of model
+
+Route by path as well as by `model`, so embeddings (`/v1/embeddings`),
+speech to text (`/v1/audio/transcriptions`, multipart with `model` as a form
+field) and text to speech (`/v1/audio/speech`) can be added as backends
+through config, sharing the same keys, queue and lock. Not in the first
+version; the first version serves chat models (LLMs and VLMs) only.
+
+Front-door secrets live in `secrets/` (mode 600); runtime state in `state/`.

@@ -1,0 +1,17 @@
+# Machine-specific settings and secrets
+.env
+.env.bak.*
+secrets/
+
+# Runtime state: keys file, Tailscale node state, generated serve config
+state/
+keys.json
+
+# Local configuration (the example is tracked)
+config/config.toml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
