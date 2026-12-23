@@ -90,6 +90,9 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 - If `LOCK_FILE` is set, each job holds `flock` on it while it runs. A job waits
   while someone else holds it.
 - Streaming jobs hold their slot until the stream ends.
+- Jobs submitted through `/v1/jobs` have their own, longer wait limit
+  (`JOB_MAX_WAIT_SECONDS`), so a long lock holder such as a benchmark delays
+  them instead of failing them. Live requests keep `MAX_WAIT_SECONDS`.
 
 ## Logs
 
