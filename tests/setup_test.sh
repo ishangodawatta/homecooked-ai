@@ -159,7 +159,11 @@ cat > "$WORK/tailscale" <<'EOF'
 case "$1 $2" in
   "status "*)
     [ "${TS_STUB_STATUS_RC:-0}" -eq 0 ] || exit "$TS_STUB_STATUS_RC"
-    printf '{"Self": {"DNSName": "node.example-tailnet.ts.net."}}\n'
+    if [ "${TS_STUB_FUNNEL:-1}" = 1 ]; then
+      printf '{"Self": {"DNSName": "node.example-tailnet.ts.net.", "CapMap": {"funnel": null, "https": null}}}\n'
+    else
+      printf '{"Self": {"DNSName": "node.example-tailnet.ts.net.", "CapMap": {"https": null}}}\n'
+    fi
     ;;
   "serve status"|"funnel status") cat "$TS_STUB_CFG" ;;
   *) printf '%s\n' "$*" >> "$TS_STUB_LOG" ;;
@@ -231,6 +235,18 @@ check "tailscale-host funnel: Serve-only config is not reused" contains "$OUT" "
 printf '{}\n' > "$TS_STUB_CFG"
 OUT=$(ts_setup "$d")
 check "tailscale-host funnel: runs tailscale funnel" log_is "funnel --bg --https=443 http://127.0.0.1:$STUB_PORT"
+
+# 12b. Funnel not allowed in the tailnet policy: setup stops before writing
+#      anything and prints the one-time policy change.
+d=$(fresh_copy ts-host-no-funnel)
+OUT=$(TS_STUB_FUNNEL=0 ts_setup "$d" --no-start --front-door tailscale-host --funnel --backend "$STUB_URL")
+check "Funnel not allowed: setup fails" [ $? -ne 0 ]
+check "Funnel not allowed: prints the policy change" contains "$OUT" '{"target": ["autogroup:member"], "attr": ["funnel"]}'
+check "Funnel not allowed: says where to make it" contains "$OUT" "https://login.tailscale.com/admin/acls/file"
+check "Funnel not allowed: no .env" [ ! -e "$d/.env" ]
+check "Funnel not allowed: tailscale funnel not called" log_is ""
+OUT=$(TS_STUB_FUNNEL=0 ts_setup "$d" --no-start --front-door tailscale-host --backend "$STUB_URL")
+check "Serve without Funnel permission: setup exits 0" [ $? -eq 0 ]
 
 # 13. The host's Tailscale is not logged in: setup stops before writing .env.
 d=$(fresh_copy ts-host-down)

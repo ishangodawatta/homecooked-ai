@@ -300,8 +300,19 @@ setup only prints the command. Tailscale keeps serving after
 
 As Serve, plus:
 
-1. Allow Funnel for the node in your tailnet policy file (the `funnel` node
-   attribute).
+1. Allow Funnel in your tailnet policy, once per tailnet. In the admin
+   console open [Access controls](https://login.tailscale.com/admin/acls/file)
+   and add this to `"nodeAttrs"` (create the list if it is missing):
+
+   ```json
+   {"target": ["autogroup:member"], "attr": ["funnel"]},
+   ```
+
+   That lets your own devices use Funnel; use your user or a tag instead of
+   `autogroup:member` to narrow it. HTTPS certificates must be on too (DNS,
+   HTTPS Certificates). With `--front-door tailscale-host`, setup checks this
+   first and, if it is missing, prints these steps and stops before changing
+   anything.
 2. Set `TS_FUNNEL=true` (or `./setup --funnel`). `TS_HTTPS_PORT` must be 443,
    8443 or 10000.
 

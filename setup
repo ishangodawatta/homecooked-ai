@@ -236,6 +236,32 @@ write_secret() {
   chmod 600 "$2"
 }
 
+# ts_funnel_allowed: true when the tailnet policy lets this machine use Funnel.
+# Tailscale lists the machine's permissions in "status --json": Funnel shows
+# as the "funnel" attribute and its allowed ports.
+ts_funnel_allowed() {
+  "$TAILSCALE" status --json --peers=false 2>/dev/null \
+    | grep -qE '"funnel"[[:space:]]*:|/cap/funnel-ports'
+}
+
+# funnel_instructions WHO: the one-time change in the tailnet policy.
+funnel_instructions() {
+  say ""
+  say "Tailscale Funnel needs permission in your tailnet policy, once:"
+  say "  1. Open https://login.tailscale.com/admin/acls/file"
+  say "     (Tailscale admin console, Access controls; you must be an admin)."
+  say "  2. In the policy, add this to \"nodeAttrs\" (create the list if it is"
+  say "     missing). It lets your own devices use Funnel; to limit it further,"
+  say "     replace autogroup:member with your user or a tag."
+  say ""
+  say '       {"target": ["autogroup:member"], "attr": ["funnel"]},'
+  say ""
+  say "  3. Save. HTTPS certificates must also be on (admin console, DNS,"
+  say "     HTTPS Certificates)."
+  say "Then rerun this command on $1. Nothing has been changed yet."
+  say ""
+}
+
 # --- 1. Checks --------------------------------------------------------------
 
 step "Checking prerequisites"
@@ -402,6 +428,11 @@ if [ "$FRONT_DOOR" = tailscale-host ]; then
   "$TAILSCALE" status >/dev/null 2>&1 \
     || die "tailscale-host needs this machine's Tailscale running and logged in ('tailscale status' failed)"
   say "This machine's Tailscale: running"
+  if [ "$FUNNEL" -eq 1 ] && ! ts_funnel_allowed; then
+    funnel_instructions "this machine"
+    die "Funnel is not allowed for this machine yet; follow the steps above, then rerun setup"
+  fi
+  [ "$FUNNEL" -eq 1 ] && say "Funnel: allowed for this machine"
 fi
 
 CF_HOSTNAME=$(get_env "$ENV_FILE" CF_HOSTNAME)
