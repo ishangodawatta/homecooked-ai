@@ -32,7 +32,11 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
-    settings = Settings.from_env()
+    try:
+        settings = Settings.from_env()
+    except ValueError as e:
+        print(f"error: bad setting: {e}", file=sys.stderr)
+        return 1
 
     if args.command == "serve":
         import uvicorn

@@ -414,3 +414,57 @@ async def test_responses_recipe_uses_instructions_and_text_format(make):
     assert sent["text"] == {"verbosity": "low", "format": {
         "type": "json_schema", "name": "colour", "schema": {"type": "object"}, "strict": True}}
     assert "messages" not in sent and "response_format" not in sent
+
+
+
+APP = "https://receipts.example.com"
+PREFLIGHT = {"origin": APP, "access-control-request-method": "POST",
+             "access-control-request-headers": "authorization, content-type"}
+
+
+async def test_no_cors_headers_by_default(h):
+    key = h.key()
+    r = await h.client.post(CHAT, json=msg(), headers={**h.auth(key), "origin": APP})
+    assert r.status_code == 200 and "access-control-allow-origin" not in r.headers
+    r = await h.client.options(CHAT, headers=PREFLIGHT)
+    assert "access-control-allow-origin" not in r.headers
+
+
+async def test_cors_allows_listed_origins_only(make):
+    h = await make(cors_origins=(APP,))
+    key = h.key()
+    r = await h.client.options(CHAT, headers=PREFLIGHT)
+    assert r.status_code == 200
+    assert r.headers["access-control-allow-origin"] == APP
+    assert "authorization" in r.headers["access-control-allow-headers"].lower()
+    assert "access-control-allow-credentials" not in r.headers
+    r = await h.client.post(CHAT, json=msg(), headers={**h.auth(key), "origin": APP})
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] == APP
+    assert "x-request-id" in r.headers["access-control-expose-headers"].lower()
+    # A page elsewhere gets no permission, so its browser blocks the call.
+    r = await h.client.options(CHAT, headers={**PREFLIGHT, "origin": "https://evil.example.com"})
+    assert r.status_code == 400 and "access-control-allow-origin" not in r.headers
+    r = await h.client.post(CHAT, json=msg(), headers={**h.auth(key),
+                                                       "origin": "https://evil.example.com"})
+    assert "access-control-allow-origin" not in r.headers
+    # The key is still required: CORS only decides what browsers may read.
+    r = await h.client.post(CHAT, json=msg(), headers={"origin": APP})
+    assert r.status_code == 401 and r.headers["access-control-allow-origin"] == APP
+
+
+def test_cors_origins_setting_is_checked(monkeypatch):
+    from homecooked_ai.settings import Settings
+    monkeypatch.setenv("CORS_ORIGINS", " https://A.example.com/ , http://127.0.0.1:3000 ")
+    assert Settings.from_env().cors_origins == ("https://a.example.com", "http://127.0.0.1:3000")
+    for bad in ("*", "https://*.ts.net", "a.example.com", "https://a.example.com/path",
+                "ftp://a.example.com"):
+        monkeypatch.setenv("CORS_ORIGINS", bad)
+        with pytest.raises(ValueError, match="CORS_ORIGINS"):
+            Settings.from_env()
+
+
+def test_cli_reports_a_bad_setting(monkeypatch, capsys):
+    from homecooked_ai.cli import main
+    monkeypatch.setenv("CORS_ORIGINS", "*")
+    assert main(["keys", "list"]) == 1
+    assert "bad setting" in capsys.readouterr().err

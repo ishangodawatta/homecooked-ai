@@ -181,6 +181,31 @@ they work when the backend and model support them.
 The OpenAI SDKs retry 429 and 5xx responses on their own and honour
 `Retry-After`, which suits the gateway's [queue errors](#errors).
 
+### Calling from a web page
+
+A web app can call the gateway straight from the browser, with each person's
+own key, so the key never passes through the app's server. Browsers allow
+this only for pages the gateway names, so list the app's origin in `.env`
+and restart the gateway:
+
+```sh
+CORS_ORIGINS=https://receipts.example.com
+```
+
+- Use exact origins (scheme, host and port, no path). Wildcards are refused:
+  a page you do not control could otherwise read the answers.
+- The key is still checked on every call. CORS only decides which pages'
+  scripts may send requests and read the answers; anything outside a browser
+  ignores it.
+- The browser must reach the gateway, so outside your tailnet it needs a
+  public front door ([Tailscale Funnel](#tailscale-funnel) or
+  [Cloudflare Tunnel](#cloudflare-tunnel--access)). Cloudflare Access login
+  pages do not work for these calls; rely on the key.
+- Give the app's users their own keys, limited to the models the app needs and
+  to a request rate (`./homecooked keys add NAME --models MODEL --rpm 10`).
+- The app's own content security policy must allow the gateway's URL in
+  `connect-src`.
+
 ### Behind a router (NVIDIA NeMo Switchyard, LiteLLM)
 
 homecooked-ai does not choose between models or providers. A router does that,
@@ -461,6 +486,7 @@ tell them apart.
 | `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
 | `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`, as the gateway container sees it. On macOS setup writes `host.docker.internal` for a server on the Mac. Ignored when `config.toml` has `[[backends]]`. |
 | `BACKEND_API_KEY` | empty | Key sent to the backend, if it needs one. |
+| `CORS_ORIGINS` | empty | Web pages allowed to call the API from a browser, as exact origins separated by commas, for example `https://receipts.example.com`. Empty: none. No wildcards. See [Calling from a web page](#calling-from-a-web-page). |
 | `BACKEND_TIMEOUT_SECONDS` | `900` | Longest one backend call may run before 504. |
 | `MAX_CONCURRENCY` | `1` | Jobs run at once on each backend (unless `config.toml` sets `concurrency`). |
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
