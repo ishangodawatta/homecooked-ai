@@ -119,3 +119,30 @@ quality only. No timeouts or errors occurred.
   18/23 and below hosted hy3's 24/24), and thinking is what made Qwen3 too slow here.
   Its speed with thinking on still needs measuring on an unloaded machine before it can
   be recommended for latency-sensitive gating.
+
+### Same model through Ollama (2026-12-24) -- quality only
+
+Ollama 0.40.25, model `ornith-1.5-9b` imported from the same Q5_K_M GGUF with
+`RENDERER qwen3.5` / `PARSER qwen3.5`, default 4096 context (the longest prompt was ~1,425
+tokens, so nothing was truncated). Harness `b01733a` unchanged apart from the output path
+and two extra fields that the agent loop does not keep. Run with the Mac otherwise idle
+(`MAC_BUSY` held); `elapsed` is still not a benchmark-ready measurement. Raw JSON in
+`results/mac-ornith-ollama-2026-12-24/`.
+
+| Condition | Pass /24 | Excl. tc3, tc4, tc7 /15 | Per case tc1-tc8 |
+|---|---|---|---|
+| Thinking on (default) | **22/24** | 14/15 | 3 3 3 2 3 2 3 3 |
+| `think: false` (ignored by Ollama's `/v1` endpoint; still thinks) | 20/24 | 13/15 | 1 3 2 3 3 3 2 3 |
+| Off (`reasoning_effort: "none"`, verified: no `reasoning` returned) | 15/24 | 9/15 | 0 0 0 3 3 3 3 3 |
+
+- Tool calls always arrived in `tool_calls`; none were inlined in `content`.
+- **Thinking control on Ollama's OpenAI-compatible endpoint:** `think: false` is ignored
+  (reasoning still returned, same completion length); `reasoning_effort: "none"` works
+  (median completion 118 tokens against ~355 with thinking).
+- With thinking off it fails the same three cases as on llama-server: it replies to an
+  unaddressed message (tc1), gets the event wrong (tc2), and searches before asking
+  (tc3). Ollama scored higher than llama-server in every condition (22 vs 21 on, 15 vs
+  11 off), so the server difference is real but smaller than the thinking difference.
+- Conclusion: Ornith-1.5-9B is the strongest local model tested on this suite, but
+  only with thinking on. Whether that is fast enough for this workload needs a
+  benchmark-ready timing run.
