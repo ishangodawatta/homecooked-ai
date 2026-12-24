@@ -6,11 +6,13 @@ import argparse
 import sys
 
 from .keys import KeyStore
-from .settings import Settings
+from .settings import Settings, load_env_file
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="homecooked-ai")
+    parser.add_argument("--env-file", metavar="PATH",
+                        help="read settings from this .env file first (for running without Docker)")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve", help="run the gateway")
     keys = sub.add_parser("keys", help="manage caller keys").add_subparsers(
@@ -24,6 +26,12 @@ def main(argv: list[str] | None = None) -> int:
     revoke = keys.add_parser("revoke")
     revoke.add_argument("name")
     args = parser.parse_args(argv)
+    if args.env_file:
+        try:
+            load_env_file(args.env_file)
+        except (OSError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     settings = Settings.from_env()
 
     if args.command == "serve":
