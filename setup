@@ -903,9 +903,26 @@ else
       say "This machine's Tailscale already serves the gateway: kept."
     elif [ "$state" = empty ] || [ "$FORCE" -eq 1 ]; then
       [ "$state" = other ] && warn "--force: replacing what this machine's Tailscale serves on port $TS_HTTPS_PORT"
-      "$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" >/dev/null \
-        || die "'$TS_HOST_CMD' failed; see 'tailscale $(ts_host_mode) status'"
-      say "Turned on: $TS_HOST_CMD"
+      if ts_err=$("$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" 2>&1 >/dev/null); then
+        say "Turned on: $TS_HOST_CMD"
+      else
+        case "$ts_err" in
+          *"must be root"*|*"Access denied"*|*"permission denied"*)
+            # Tailscale needs root to change a serve configuration that holds
+            # paths or Unix sockets, even for its operator user.
+            say ""
+            say "This machine's Tailscale needs root to change its serve configuration"
+            say "(it said: $(printf '%s' "$ts_err" | head -n 1))."
+            say "The gateway is running. Turn on the front door once, yourself, with:"
+            say ""
+            say "  sudo $TS_HOST_CMD"
+            say ""
+            say "It changes only port $TS_HTTPS_PORT. Then rerun ./setup to check it."
+            die "the front door is not on yet; run the sudo command above"
+            ;;
+          *) die "'$TS_HOST_CMD' failed: $(printf '%s' "$ts_err" | head -n 1)" ;;
+        esac
+      fi
     else
       warn "this machine's Tailscale already serves something else on port $TS_HTTPS_PORT; setup left it alone."
       warn "Check with 'tailscale serve status', then run: $TS_HOST_CMD"

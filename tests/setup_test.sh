@@ -166,7 +166,10 @@ case "$1 $2" in
     fi
     ;;
   "serve status"|"funnel status") cat "$TS_STUB_CFG" ;;
-  *) printf '%s\n' "$*" >> "$TS_STUB_LOG" ;;
+  *)
+    printf '%s\n' "$*" >> "$TS_STUB_LOG"
+    if [ -n "${TS_STUB_SERVE_ERR:-}" ]; then printf '%s\n' "$TS_STUB_SERVE_ERR" >&2; exit 1; fi
+    ;;
 esac
 EOF
 chmod +x "$WORK/bin/docker" "$WORK/tailscale"
@@ -245,6 +248,13 @@ sed -i.orig "s/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT=8443/" "$d/.env" && rm -f "$d/.en
 OUT=$(ts_setup "$d")
 check "tailscale-host, other app on 443: serves 8443 without --force" log_is "serve --bg --https=8443 http://127.0.0.1:$STUB_PORT"
 check "tailscale-host, other app on 443: prints the 8443 URL" contains "$OUT" "https://node.example-tailnet.ts.net:8443/v1"
+
+# 12c. Tailscale needs root to change the serve configuration: setup prints
+#      the exact sudo command instead of a bare error.
+printf '{}\n' > "$TS_STUB_CFG"
+OUT=$(TS_STUB_SERVE_ERR="sending serve config: 401 Unauthorized: must be root, or be an operator and able to run 'sudo tailscale' to serve a path or Unix socket" ts_setup "$d")
+check "serve needs root: setup fails" [ $? -ne 0 ]
+check "serve needs root: prints the sudo command" contains "$OUT" "sudo tailscale serve --bg --https=8443 http://127.0.0.1:$STUB_PORT"
 
 # 12b. Funnel not allowed in the tailnet policy: setup stops before writing
 #      anything and prints the one-time policy change.
