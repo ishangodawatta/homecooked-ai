@@ -87,3 +87,35 @@ practical low-cost tier for now, rather than a self-hosted local model. Revisit 
 inference specifically for offline operation or as a hedge against the free tier
 changing, not as a latency or quality upgrade -- on the evidence so far it would be a
 downgrade on both.
+
+## Addendum (2026-12-24): Ornith-1.5-9B on the M3 Pro Mac -- quality only
+
+Same harness (`b01733a`, unchanged cases, rubric and loop; temperature 0.3, 11 tools,
+8x3, 180s timeout), run from a scratch copy that only added a llama-server backend,
+the two thinking-off methods and timing capture. Raw JSON in
+`results/mac-ornith-2026-12-24/`.
+
+Setup: llama-server 1.2.0 (build 13368), `--jinja`, `-c 16384`, one slot, no vision
+projector; Ornith-1.5-9B Q5_K_M GGUF (SHA-256 `e4d9634a...247d`, as reported by the
+running agent). **The Mac was under heavy load** (memory pressure warning, ~7 GB swap),
+so the `elapsed` fields in the JSON are not valid speed measurements; this run is
+quality only. No timeouts or errors occurred.
+
+| Thinking mode | Pass /24 | Excl. tc3, tc4, tc7 /15 | Per case tc1-tc8 |
+|---|---|---|---|
+| On (default) | **21/24** | 13/15 | 3 3 3 3 3 1 2 3 |
+| `/no_think` suffix (ignored by the template; still thinks) | 18/24 | 11/15 | 3 3 1 3 3 0 3 2 |
+| Off (`chat_template_kwargs: {enable_thinking: false}`) | 11/24 | 6/15 | 0 0 0 3 3 3 2 0 |
+
+- Tool calls always arrived in `tool_calls`, never inlined in `content`.
+- With thinking off it replied to an unaddressed message (tc1), booked the wrong date
+  (tc2), asked its clarifying question as text instead of via the tool (tc3), and added
+  an unneeded `session_search` (tc8). With thinking on, tc6 failed through repeated
+  `session_search` calls instead of `send_message`.
+- **Not directly comparable** with the table above on tool-call formatting: those runs
+  used Ollama, this one llama-server, and no Ollama run of Ornith was done. Different
+  hardware too. Three trials per case, so differences of a few points are within noise.
+- Implication: Ornith is only competitive with thinking on (21/24, above local Qwen3-8B's
+  18/23 and below hosted hy3's 24/24), and thinking is what made Qwen3 too slow here.
+  Its speed with thinking on still needs measuring on an unloaded machine before it can
+  be recommended for latency-sensitive gating.
