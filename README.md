@@ -85,6 +85,7 @@ Every question has a flag, so setup can run from a script:
 ./setup --yes --backend http://127.0.0.1:11434/v1 --front-door none
 ./setup --yes --front-door tailscale --ts-authkey-file ~/ts-authkey.txt
 ./setup --yes --front-door tailscale --funnel --ts-authkey-file ~/ts-authkey.txt
+./setup --yes --front-door tailscale-host
 ./setup --yes --front-door cloudflare --cf-token-file ~/cf-token.txt --cf-hostname llm.example.com
 ```
 
@@ -92,9 +93,9 @@ Every question has a flag, so setup can run from a script:
 |---|---|
 | `--yes` | Ask nothing; use flags and defaults. Also the behaviour when input is not a terminal. |
 | `--backend URL` | OpenAI-compatible base URL of the model server. `/v1` is added if missing. Default: the first of `127.0.0.1:11434` (Ollama) and `127.0.0.1:8080` (llama-server) that answers. |
-| `--front-door NAME` | `none`, `tailscale` or `cloudflare`. Default: `none`. |
+| `--front-door NAME` | `none`, `tailscale`, `tailscale-host` or `cloudflare`. Default: `none`. |
 | `--ts-authkey-file PATH` | File holding a Tailscale auth key. Copied to `secrets/ts-authkey`. |
-| `--funnel` | Use Tailscale Funnel (public internet) instead of Serve. Implies `--front-door tailscale`. |
+| `--funnel` | Use Tailscale Funnel (public internet) instead of Serve. Implies `--front-door tailscale` unless `tailscale-host` is given. |
 | `--cf-token-file PATH` | File holding a Cloudflare Tunnel token. Copied to `secrets/cf-tunnel-token`. |
 | `--cf-hostname NAME` | Public hostname of the tunnel; used only to print the URL. |
 | `--lock-file PATH` | Absolute host path of a [lock file](#lock-file). |
@@ -206,15 +207,17 @@ you expect, or the router will give up on jobs that are still queued.
 
 The gateway is reachable on this machine's `127.0.0.1` only. (On macOS it
 listens on all addresses inside its container, and that port is published on
-the Mac's `127.0.0.1` only; see [macOS](#macos).) A front door is a second container
-in the same Compose project that brings traffic from outside to it. You choose
-one with `COMPOSE_PROFILES` in `.env` (setup does this for you).
+the Mac's `127.0.0.1` only; see [macOS](#macos).) A front door brings traffic
+from outside to it: a second container in the same Compose project, or this
+machine's own Tailscale. You choose one with `COMPOSE_PROFILES` and
+`TS_ON_HOST` in `.env` (setup does this for you).
 
 | Front door | `COMPOSE_PROFILES` | Reachable from | What filters traffic before it reaches your machine | Choose it when |
 |---|---|---|---|---|
 | None | empty | This machine only | Nothing is exposed | Callers run on the same machine, or you will add your own proxy. |
 | Tailscale Serve | `tailscale` | Devices on your tailnet | Tailscale: only your tailnet's devices can connect | Your callers are your own devices or servers. The usual choice. |
 | Tailscale Funnel | `tailscale` and `TS_FUNNEL=true` | The public internet | Nothing: every request reaches the gateway, which checks the key | A caller cannot join your tailnet (for example a hosted service) and you accept a public endpoint. |
+| This machine's Tailscale (Serve or Funnel) | empty and `TS_ON_HOST=true` | As Serve or Funnel above | As Serve or Funnel above | The machine is already on your tailnet and you want its own name, with no auth key and no extra node. Usual on a Mac. |
 | Cloudflare Tunnel + Access | `cloudflare` | The public internet, filtered | Cloudflare Access: requests without a valid service token are refused at Cloudflare | You need public reach but want requests filtered before they reach the machine. |
 
 Security trade-off in one line: with Funnel the gateway key is the only
@@ -241,6 +244,28 @@ exact URL once the node is up.
 The container uses userspace networking: it needs no `/dev/net/tun`, no
 `NET_ADMIN` and changes no host routes, and it runs alongside a Tailscale
 client already installed on the host.
+
+### This machine's Tailscale
+
+If Tailscale already runs on this machine, logged in to your tailnet, it can
+be the front door itself: no container, no auth key and no extra node.
+
+1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates.
+2. Run `./setup --front-door tailscale-host` (add `--funnel` for the public
+   internet), or choose `tailscale-host` when asked.
+
+After the gateway is healthy, setup runs
+`tailscale serve --bg --https=TS_HTTPS_PORT http://127.0.0.1:GATEWAY_PORT`
+(`tailscale funnel` with `TS_FUNNEL=true`). The base URL is
+`https://<this-machine>.<your-tailnet>.ts.net/v1`; setup prints it, and the
+command that turns it off, `tailscale serve --https=TS_HTTPS_PORT off`.
+
+Setup changes this machine's Tailscale only when nothing is served yet. If it
+already serves the gateway, setup keeps it. If it serves anything else, setup
+leaves it alone and prints the command to run; `--force` lets setup run it.
+That command changes only the handler for `TS_HTTPS_PORT`. With `--no-start`
+setup only prints the command. Tailscale keeps serving after
+`docker compose down`, until you turn it off.
 
 ### Tailscale Funnel
 
@@ -291,7 +316,13 @@ On macOS, Docker runs containers in a Linux virtual machine, and that machine
 has no access to the Apple GPU. So the model server (Ollama, LM Studio,
 `mlx_lm.server`) runs natively on the Mac, and only the gateway and the
 front door run in Docker. Any Docker runtime with the Compose plugin works:
-Docker Desktop, OrbStack or Colima.
+Docker Desktop, OrbStack or Colima. With Colima and Homebrew's `docker`,
+also install `docker-buildx`, or Compose builds the gateway image with the
+older builder and prints a warning.
+
+The usual front door on a Mac is the Mac's own Tailscale
+(`--front-door tailscale-host`); see
+[This machine's Tailscale](#this-machines-tailscale).
 
 `./setup` detects macOS and:
 
@@ -371,7 +402,7 @@ tell them apart.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `COMPOSE_PROFILES` | empty | Front door: empty (none), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
+| `COMPOSE_PROFILES` | empty | Front-door container: empty (none, or this machine's Tailscale), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
 | `COMPOSE_FILE` | unset | On macOS setup sets it to `compose.yaml:compose.macos.yaml`; see [macOS](#macos). Docker Compose reads it directly. Leave it unset on Linux: an empty `COMPOSE_FILE=` makes Compose fail. |
 | `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). On macOS `compose.macos.yaml` sets `0.0.0.0` inside the container. |
 | `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
@@ -389,6 +420,7 @@ tell them apart.
 | `LOG_FORMAT` | `text` | `text` or `json`. |
 | `TS_HOSTNAME` | `homecooked-ai` | Tailscale node name. |
 | `TS_FUNNEL` | `false` | `true`: Tailscale Funnel (public). `false`: Serve (tailnet only). |
+| `TS_ON_HOST` | `false` | `true`: the front door is this machine's own Tailscale (`--front-door tailscale-host`), set up by setup; `COMPOSE_PROFILES` is then empty. |
 | `TS_HTTPS_PORT` | `443` | HTTPS port on the tailnet. Funnel allows 443, 8443 or 10000. |
 | `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
 

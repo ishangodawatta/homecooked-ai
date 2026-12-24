@@ -4,8 +4,10 @@
 # Each case runs setup with --yes and --dry-run or --no-start in a fresh
 # temporary copy of the repository, against a stub OpenAI-compatible backend
 # on a free local port. HOMECOOKED_OS selects the platform, so both platforms
-# are tested on either machine. Nothing here calls a real model server or
-# starts containers.
+# are tested on either machine. The tailscale-host cases run the start path
+# with stub docker and tailscale commands (HOMECOOKED_TAILSCALE), the stub
+# backend standing in for the gateway's /health. Nothing here calls a real
+# model server, starts containers or changes this machine's Tailscale.
 
 set -u
 
@@ -34,7 +36,12 @@ import http.server, json, socket, sys
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/v1/models":
+        if self.path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+        elif self.path == "/v1/models":
             body = json.dumps({"object": "list", "data": [{"id": "stub-model", "object": "model"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -132,6 +139,107 @@ check "Linux: setup exits 0" [ $? -eq 0 ]
 check "Linux: .env does not set COMPOSE_FILE" not_set "$d" COMPOSE_FILE
 check "Linux: BACKEND_URL unchanged" env_is "$d" BACKEND_URL "$STUB_URL"
 check "Linux: serve.json proxies to 127.0.0.1" grep -q '"Proxy": "http://127.0.0.1:8642"' "$d/state/tailscale/serve.json"
+
+# --- tailscale-host: stub docker and tailscale --------------------------------
+
+mkdir -p "$WORK/bin"
+cat > "$WORK/bin/docker" <<'EOF'
+#!/bin/sh
+# Stub docker: every command succeeds and starts nothing.
+exit 0
+EOF
+cat > "$WORK/tailscale" <<'EOF'
+#!/bin/sh
+# Stub tailscale. TS_STUB_CFG: file with the "serve status --json" output.
+# TS_STUB_STATUS_RC: exit status of "status". Calls are appended to TS_STUB_LOG.
+case "$1 $2" in
+  "status "*)
+    [ "${TS_STUB_STATUS_RC:-0}" -eq 0 ] || exit "$TS_STUB_STATUS_RC"
+    printf '{"Self": {"DNSName": "node.example-tailnet.ts.net."}}\n'
+    ;;
+  "serve status"|"funnel status") cat "$TS_STUB_CFG" ;;
+  *) printf '%s\n' "$*" >> "$TS_STUB_LOG" ;;
+esac
+EOF
+chmod +x "$WORK/bin/docker" "$WORK/tailscale"
+export TS_STUB_LOG="$WORK/ts.log" TS_STUB_CFG="$WORK/ts.cfg"
+
+# ts_setup DIR ARGS...: run setup with the stubs, the stub backend standing in
+# for the gateway. The first run writes .env with --no-start; the gateway port
+# is then pointed at the stub and the real run keeps that .env.
+ts_setup() {
+  local dir=$1; shift
+  : > "$TS_STUB_LOG"
+  (cd "$dir" && PATH="$WORK/bin:$PATH" HOMECOOKED_TAILSCALE="$WORK/tailscale" \
+    HOMECOOKED_OS=Darwin bash ./setup --yes "$@" 2>&1)
+}
+ts_prepare() {
+  local dir=$1; shift
+  ts_setup "$dir" --no-start --backend "$STUB_URL" "$@" >/dev/null
+  sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$dir/.env" && rm -f "$dir/.env.orig"
+}
+SERVE_CALL="serve --bg --https=443 http://127.0.0.1:$STUB_PORT"
+OURS_CFG="{\"TCP\": {\"443\": {\"HTTPS\": true}}, \"Web\": {\"node.example-tailnet.ts.net:443\": {\"Handlers\": {\"/\": {\"Proxy\": \"http://127.0.0.1:$STUB_PORT\"}}}}}"
+log_is() { [ "$(cat "$TS_STUB_LOG")" = "$1" ]; }
+
+# 8. Nothing served yet: setup turns on Serve to the gateway.
+printf '{}\n' > "$TS_STUB_CFG"
+d=$(fresh_copy ts-host)
+ts_prepare "$d" --front-door tailscale-host
+check "tailscale-host: COMPOSE_PROFILES is empty" env_is "$d" COMPOSE_PROFILES ""
+check "tailscale-host: TS_ON_HOST=true" env_is "$d" TS_ON_HOST true
+check "tailscale-host --no-start: tailscale not called" log_is ""
+OUT=$(ts_setup "$d")
+check "tailscale-host: setup exits 0" [ $? -eq 0 ]
+check "tailscale-host: runs tailscale serve to the gateway" log_is "$SERVE_CALL"
+check "tailscale-host: prints the remote URL" contains "$OUT" "Remote base URL: https://node.example-tailnet.ts.net/v1"
+check "tailscale-host: prints how to turn it off" contains "$OUT" "tailscale serve --https=443 off"
+
+# 9. Already serving the gateway: kept, not run again.
+printf '%s\n' "$OURS_CFG" > "$TS_STUB_CFG"
+OUT=$(ts_setup "$d")
+check "tailscale-host rerun: existing gateway serve is kept" contains "$OUT" "already serves the gateway: kept"
+check "tailscale-host rerun: tailscale serve not called" log_is ""
+
+# 10. Something else is served: left alone without --force.
+printf '{"TCP": {"443": {"HTTPS": true}}, "Web": {"node.example-tailnet.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}}}\n' > "$TS_STUB_CFG"
+OUT=$(ts_setup "$d")
+check "tailscale-host other config: setup exits 0" [ $? -eq 0 ]
+check "tailscale-host other config: left alone" log_is ""
+check "tailscale-host other config: warns and prints the command" contains "$OUT" "setup left it alone"
+
+# 11. ... and changed with --force.
+d=$(fresh_copy ts-host-force)
+ts_prepare "$d" --front-door tailscale-host
+# --force rewrites .env from .env.example: point the example at the stub too.
+sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$d/.env.example" && rm -f "$d/.env.example.orig"
+OUT=$(ts_setup "$d" --force --front-door tailscale-host --backend "$STUB_URL")
+check "tailscale-host --force: changes the existing config" log_is "$SERVE_CALL"
+check "tailscale-host --force: warns that it changes it" contains "$OUT" "changing this machine's existing Tailscale serve"
+
+# 12. Funnel uses tailscale funnel, and a Serve-only config is not taken as ours.
+printf '%s\n' "$OURS_CFG" > "$TS_STUB_CFG"
+d=$(fresh_copy ts-host-funnel)
+ts_prepare "$d" --front-door tailscale-host --funnel
+OUT=$(ts_setup "$d")
+check "tailscale-host funnel: TS_FUNNEL=true" env_is "$d" TS_FUNNEL true
+check "tailscale-host funnel: Serve-only config is not reused" contains "$OUT" "setup left it alone"
+printf '{}\n' > "$TS_STUB_CFG"
+OUT=$(ts_setup "$d")
+check "tailscale-host funnel: runs tailscale funnel" log_is "funnel --bg --https=443 http://127.0.0.1:$STUB_PORT"
+
+# 13. The host's Tailscale is not logged in: setup stops before writing .env.
+d=$(fresh_copy ts-host-down)
+OUT=$(TS_STUB_STATUS_RC=1 ts_setup "$d" --no-start --front-door tailscale-host --backend "$STUB_URL")
+check "tailscale-host, Tailscale down: setup fails" [ $? -ne 0 ]
+check "tailscale-host, Tailscale down: says why" contains "$OUT" "'tailscale status' failed"
+check "tailscale-host, Tailscale down: no .env" [ ! -e "$d/.env" ]
+
+# 14. Dry run: says what it would run, runs nothing.
+d=$(fresh_copy ts-host-dry)
+OUT=$(ts_setup "$d" --dry-run --front-door tailscale-host --backend "$STUB_URL")
+check "tailscale-host dry run: shows the command" contains "$OUT" "would run, if this machine serves nothing yet: tailscale serve --bg"
+check "tailscale-host dry run: tailscale serve not called" log_is ""
 
 # 7. The macOS override merges with compose.yaml (needs the docker CLI only).
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then

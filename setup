@@ -18,10 +18,12 @@ Options:
   --yes                    Do not ask; use flags and defaults.
   --backend URL            OpenAI-compatible backend base URL, for example
                            http://127.0.0.1:11434/v1. Default: detected.
-  --front-door NAME        none, tailscale or cloudflare. Default: none.
+  --front-door NAME        none, tailscale, tailscale-host or cloudflare.
+                           Default: none.
   --ts-authkey-file PATH   File holding a Tailscale auth key.
   --funnel                 Use Tailscale Funnel (public) instead of Serve.
-                           Implies --front-door tailscale.
+                           Implies --front-door tailscale unless
+                           tailscale-host is given.
   --cf-token-file PATH     File holding a Cloudflare Tunnel token.
   --cf-hostname NAME       Public hostname of the tunnel (for the summary).
   --lock-file PATH         Absolute host path of a lock file to hold per job.
@@ -80,15 +82,19 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$FRONT_DOOR" in
-  ""|none|tailscale|cloudflare) ;;
-  *) die "--front-door must be none, tailscale or cloudflare" ;;
+  ""|none|tailscale|tailscale-host|cloudflare) ;;
+  *) die "--front-door must be none, tailscale, tailscale-host or cloudflare" ;;
 esac
 if [ "$FUNNEL" -eq 1 ]; then
   case "$FRONT_DOOR" in
     ""|tailscale) FRONT_DOOR=tailscale ;;
-    *) die "--funnel needs --front-door tailscale" ;;
+    tailscale-host) ;;
+    *) die "--funnel needs --front-door tailscale or tailscale-host" ;;
   esac
 fi
+
+# The host's tailscale command. HOMECOOKED_TAILSCALE overrides it, for tests only.
+TAILSCALE=${HOMECOOKED_TAILSCALE:-tailscale}
 case "$KEY_NAME" in
   *[!A-Za-z0-9._-]*) die "--key-name may contain only letters, digits, '.', '_' and '-'" ;;
 esac
@@ -320,20 +326,24 @@ step "Choosing a front door"
 if [ "$KEEP_ENV" -eq 1 ]; then
   FRONT_DOOR=$(get_env "$ENV_FILE" COMPOSE_PROFILES)
   [ -n "$FRONT_DOOR" ] || FRONT_DOOR=none
+  if [ "$FRONT_DOOR" = none ] && [ "$(get_env "$ENV_FILE" TS_ON_HOST)" = true ]; then
+    FRONT_DOOR=tailscale-host
+  fi
   [ "$(get_env "$ENV_FILE" TS_FUNNEL)" = true ] && FUNNEL=1
 elif [ -z "$FRONT_DOOR" ]; then
   FRONT_DOOR=none
   if [ "$INTERACTIVE" -eq 1 ]; then
     say "  none        local only (this machine)"
-    say "  tailscale   your tailnet (Serve), or the internet (Funnel)"
-    say "  cloudflare  the internet through Cloudflare Tunnel and Access"
+    say "  tailscale       your tailnet (Serve) or the internet (Funnel), as its own node"
+    say "  tailscale-host  the same, through this machine's own Tailscale"
+    say "  cloudflare      the internet through Cloudflare Tunnel and Access"
     say "See README.md, \"Front doors\", for the trade-offs."
     ask FRONT_DOOR "Front door" none
     case "$FRONT_DOOR" in
-      none|tailscale|cloudflare) ;;
-      *) die "front door must be none, tailscale or cloudflare" ;;
+      none|tailscale|tailscale-host|cloudflare) ;;
+      *) die "front door must be none, tailscale, tailscale-host or cloudflare" ;;
     esac
-    if [ "$FRONT_DOOR" = tailscale ] && [ "$FUNNEL" -eq 0 ]; then
+    if { [ "$FRONT_DOOR" = tailscale ] || [ "$FRONT_DOOR" = tailscale-host ]; } && [ "$FUNNEL" -eq 0 ]; then
       answer=no
       ask answer "Expose to the public internet with Funnel? (yes/no)" no
       [ "$answer" = yes ] && FUNNEL=1
@@ -341,10 +351,19 @@ elif [ -z "$FRONT_DOOR" ]; then
   fi
 fi
 case "$FRONT_DOOR" in
-  none|tailscale|cloudflare) ;;
+  none|tailscale|tailscale-host|cloudflare) ;;
   *) die "COMPOSE_PROFILES in .env must be empty, tailscale or cloudflare, not: $FRONT_DOOR" ;;
 esac
 say "Front door: $FRONT_DOOR$([ "$FUNNEL" -eq 1 ] && printf ' (Funnel, public)')"
+
+# The host's Tailscale must be installed, running and logged in.
+if [ "$FRONT_DOOR" = tailscale-host ]; then
+  command -v "$TAILSCALE" >/dev/null 2>&1 \
+    || die "tailscale-host needs the tailscale command on this machine"
+  "$TAILSCALE" status >/dev/null 2>&1 \
+    || die "tailscale-host needs this machine's Tailscale running and logged in ('tailscale status' failed)"
+  say "This machine's Tailscale: running"
+fi
 
 CF_HOSTNAME=$(get_env "$ENV_FILE" CF_HOSTNAME)
 [ "$KEEP_ENV" -eq 0 ] && CF_HOSTNAME=$CF_HOSTNAME_FLAG
@@ -392,6 +411,14 @@ fi
 
 step "Writing .env"
 
+# The Compose profile for the front door: none for no front door and for the
+# host's own Tailscale, which runs no container.
+compose_profile() {
+  case "$FRONT_DOOR" in
+    tailscale|cloudflare) printf '%s' "$FRONT_DOOR" ;;
+  esac
+}
+
 MACOS_COMPOSE_FILE=compose.yaml:compose.macos.yaml
 
 if [ "$KEEP_ENV" -eq 1 ]; then
@@ -399,7 +426,8 @@ if [ "$KEEP_ENV" -eq 1 ]; then
 elif [ "$DRY_RUN" -eq 1 ]; then
   [ -f "$ENV_FILE" ] && dry "back up .env to .env.bak.$STAMP"
   dry "write .env from .env.example with:"
-  say "  COMPOSE_PROFILES=$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
+  say "  COMPOSE_PROFILES=$(compose_profile)"
+  say "  TS_ON_HOST=$([ "$FRONT_DOOR" = tailscale-host ] && printf true || printf false)"
   say "  BACKEND_URL=$BACKEND_URL"
   say "  TS_FUNNEL=$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
   [ "$HOST_OS" = Darwin ] && say "  COMPOSE_FILE=$MACOS_COMPOSE_FILE"
@@ -414,7 +442,8 @@ else
   fi
   (umask 077 && cp .env.example "$ENV_FILE.new")
   chmod 600 "$ENV_FILE.new"
-  set_env "$ENV_FILE.new" COMPOSE_PROFILES "$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
+  set_env "$ENV_FILE.new" COMPOSE_PROFILES "$(compose_profile)"
+  set_env "$ENV_FILE.new" TS_ON_HOST "$([ "$FRONT_DOOR" = tailscale-host ] && printf true || printf false)"
   set_env "$ENV_FILE.new" BACKEND_URL "$BACKEND_URL"
   set_env "$ENV_FILE.new" TS_FUNNEL "$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
   [ "$HOST_OS" = Darwin ] && set_env "$ENV_FILE.new" COMPOSE_FILE "$MACOS_COMPOSE_FILE"
@@ -542,6 +571,36 @@ EOF
   say "Created caller key '$KEY_NAME' (shown once, at the end)."
 fi
 
+# --- Host Tailscale helpers (front door tailscale-host) ---------------------
+
+# ts_host_mode: serve (tailnet only) or funnel (public internet).
+ts_host_mode() {
+  if [ "$FUNNEL" -eq 1 ]; then printf funnel; else printf serve; fi
+}
+
+# ts_host_state: empty, ours (already proxies this port to the gateway) or
+# other (some other serve or funnel configuration exists).
+ts_host_state() {
+  local cfg
+  cfg=$("$TAILSCALE" serve status --json 2>/dev/null | tr -d ' \t\r\n') || cfg=""
+  case "$cfg" in
+    ""|"{}") printf empty; return ;;
+  esac
+  case "$cfg" in
+    *"\"$TS_HTTPS_PORT\":{\"HTTPS\":true}"*"\"Proxy\":\"http://127.0.0.1:$GATEWAY_PORT\""*) ;;
+    *) printf other; return ;;
+  esac
+  # Serve and Funnel share one configuration; Funnel adds AllowFunnel.
+  if [ "$FUNNEL" -eq 1 ]; then
+    case "$cfg" in *"AllowFunnel"*":$TS_HTTPS_PORT\":true"*) printf ours ;; *) printf other ;; esac
+  else
+    case "$cfg" in *"AllowFunnel"*":$TS_HTTPS_PORT\":true"*) printf other ;; *) printf ours ;; esac
+  fi
+}
+
+TS_HOST_CMD="tailscale $(ts_host_mode) --bg --https=${TS_HTTPS_PORT} http://127.0.0.1:${GATEWAY_PORT}"
+TS_HOST_OFF="tailscale $(ts_host_mode) --https=${TS_HTTPS_PORT} off"
+
 # --- 5. Start ---------------------------------------------------------------
 
 BASE_URL="http://127.0.0.1:$GATEWAY_PORT/v1"
@@ -552,8 +611,10 @@ if [ "$NO_START" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
   step "Starting"
   if [ "$DRY_RUN" -eq 1 ]; then
     dry "run: docker compose up -d --build   (profile: $FRONT_DOOR)"
+    [ "$FRONT_DOOR" = tailscale-host ] && dry "run, if this machine serves nothing yet: $TS_HOST_CMD"
   else
     say "Not starting (--no-start). Start later with: docker compose up -d --build"
+    [ "$FRONT_DOOR" = tailscale-host ] && say "Then turn on the front door with: $TS_HOST_CMD"
   fi
 else
   step "Starting"
@@ -588,6 +649,30 @@ else
     say "Test call skipped: setup does not know the existing keys."
   fi
 
+  if [ "$FRONT_DOOR" = tailscale-host ]; then
+    state=$(ts_host_state)
+    if [ "$state" = ours ]; then
+      say "This machine's Tailscale already serves the gateway: kept."
+    elif [ "$state" = empty ] || [ "$FORCE" -eq 1 ]; then
+      [ "$state" = other ] && warn "--force: changing this machine's existing Tailscale serve configuration"
+      "$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" >/dev/null \
+        || die "'$TS_HOST_CMD' failed; see 'tailscale $(ts_host_mode) status'"
+      say "Turned on: $TS_HOST_CMD"
+    else
+      warn "this machine's Tailscale already serves something else; setup left it alone."
+      warn "Check with 'tailscale serve status', then run: $TS_HOST_CMD"
+      warn "or rerun setup with --force to let it do so."
+    fi
+    dns=$("$TAILSCALE" status --json --peers=false 2>/dev/null \
+      | grep -o '"DNSName"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 \
+      | sed 's/.*"\([^"]*\)"$/\1/; s/\.$//') || true
+    if [ -n "$dns" ]; then
+      port_part=""
+      [ "$TS_HTTPS_PORT" = 443 ] || port_part=":$TS_HTTPS_PORT"
+      REMOTE_URL="https://$dns$port_part/v1"
+    fi
+  fi
+
   if [ "$FRONT_DOOR" = tailscale ]; then
     dns=""
     for _ in $(seq 1 15); do
@@ -608,6 +693,9 @@ fi
 case "$FRONT_DOOR" in
   tailscale)
     [ -n "$REMOTE_URL" ] || REMOTE_URL="https://$TS_HOSTNAME.<your-tailnet>.ts.net/v1"
+    ;;
+  tailscale-host)
+    [ -n "$REMOTE_URL" ] || REMOTE_URL="https://<this-machine>.<your-tailnet>.ts.net/v1"
     ;;
   cloudflare)
     if [ -n "$CF_HOSTNAME" ]; then REMOTE_URL="https://$CF_HOSTNAME/v1"; else REMOTE_URL="https://<your-tunnel-hostname>/v1"; fi
@@ -631,6 +719,15 @@ case "$FRONT_DOOR" in
     else
       say "Front door:      Tailscale Serve (your tailnet only)"
     fi
+    ;;
+  tailscale-host)
+    if [ "$FUNNEL" -eq 1 ]; then
+      say "Front door:      this machine's Tailscale, Funnel (public internet; only the key protects it)"
+      say "                 Funnel must be allowed for this machine in your tailnet policy."
+    else
+      say "Front door:      this machine's Tailscale, Serve (your tailnet only)"
+    fi
+    say "                 Turn it off with: $TS_HOST_OFF"
     ;;
   cloudflare)
     say "Front door:      Cloudflare Tunnel. Route the hostname to http://$GATEWAY_FROM_FRONT_DOOR:$GATEWAY_PORT"
