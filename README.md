@@ -16,6 +16,7 @@ your tailnet or the internet. Any OpenAI SDK works with it by changing
 - [Using it](#using-it)
 - [Front doors](#front-doors)
 - [macOS](#macos)
+- [Without Docker](#without-docker)
 - [Managing keys](#managing-keys)
 - [Configuration reference](#configuration-reference)
 - [API reference](#api-reference)
@@ -45,10 +46,11 @@ models, and it has no web UI or billing. See
 You need Linux or macOS, Docker with the Compose plugin, `curl`, and a model
 server already running on this machine (for example Ollama). On macOS the
 model server runs natively and only the gateway and front door run in Docker;
-see [macOS](#macos).
+see [macOS](#macos). No Docker? Use [`uv`](https://docs.astral.sh/uv/) and
+`./setup --no-docker` instead; see [Without Docker](#without-docker).
 
 ```sh
-git clone <repository URL> homecooked-ai   # the public URL is not set yet
+git clone https://github.com/ishangodawatta/homecooked-ai.git
 cd homecooked-ai
 ./setup
 ```
@@ -86,6 +88,7 @@ Every question has a flag, so setup can run from a script:
 ./setup --yes --front-door tailscale --ts-authkey-file ~/ts-authkey.txt
 ./setup --yes --front-door tailscale --funnel --ts-authkey-file ~/ts-authkey.txt
 ./setup --yes --front-door tailscale-host
+./setup --yes --no-docker --front-door tailscale-host
 ./setup --yes --front-door cloudflare --cf-token-file ~/cf-token.txt --cf-hostname llm.example.com
 ```
 
@@ -101,7 +104,8 @@ Every question has a flag, so setup can run from a script:
 | `--lock-file PATH` | Absolute host path of a [lock file](#lock-file). |
 | `--key-name NAME` | Name of the first caller key. Default: `default`. |
 | `--force` | Rewrite `.env` from `.env.example` and replace the keys file. Both are backed up first (`.env.bak.<time>`, `state/keys.json.bak.<time>`). |
-| `--no-start` | Write the files but do not start containers. |
+| `--no-docker` | Run the gateway as a service of this machine instead of in Docker: launchd on macOS, a systemd user service on Linux. Needs `uv`. Front door `none` or `tailscale-host` only. See [Without Docker](#without-docker). |
+| `--no-start` | Write the files but do not start the gateway. |
 | `--dry-run` | Print what would be done and change nothing. Only read-only checks run. |
 
 Setup is safe to rerun. Without `--force` it keeps the existing `.env`, the
@@ -350,12 +354,56 @@ Limits on macOS:
 - **The lock file only excludes other containers.** Docker's virtual machine
   shares the file with the Mac, but not its locks: a program on the Mac that
   holds `LOCK_FILE` does not pause the gateway, and the other way round.
-  Setup warns when `LOCK_FILE` is set on macOS.
+  Setup warns when `LOCK_FILE` is set on macOS. If you need the lock, run the
+  gateway [without Docker](#without-docker).
 - **The Mac must be awake.** A sleeping Mac answers no requests, through any
   front door. Keeping it awake is not handled by homecooked-ai yet.
 
 An `.env` written by an older setup has no `COMPOSE_FILE`. Setup warns about
 it; add the line, or rerun `./setup --force`.
+
+## Without Docker
+
+`./setup --no-docker` runs the gateway as a service of this machine instead
+of in a container. It needs [`uv`](https://docs.astral.sh/uv/) and nothing
+else; uv fetches a suitable Python if the machine has none. Use it when Docker
+is not installed or not wanted, or on macOS when the [lock file](#lock-file)
+must also keep out programs running on the Mac itself.
+
+```sh
+./setup --no-docker                               # asks the usual questions
+./setup --yes --no-docker --front-door tailscale-host
+```
+
+Setup then:
+
+- installs the gateway and its dependencies, at the versions in
+  `gateway/uv.lock`, into `state/venv` (`uv sync`);
+- writes `RUN_MODE=native` to `.env`, so reruns and `./homecooked` know;
+- leaves `BACKEND_URL` as given: `127.0.0.1` means this machine, also on macOS;
+- writes and starts a service that runs
+  `state/venv/bin/homecooked-ai --env-file .env serve` from the checkout and
+  restarts it if it stops:
+
+| | macOS | Linux |
+|---|---|---|
+| Service | launchd agent `ai.homecooked.gateway`, in `~/Library/LaunchAgents/` | systemd user service `homecooked-ai.service`, in `~/.config/systemd/user/` |
+| Starts | at login | at login (see below) |
+| Logs | `state/gateway.log` | `journalctl --user -u homecooked-ai` |
+| Stop | `launchctl bootout gui/$(id -u)/ai.homecooked.gateway` | `systemctl --user disable --now homecooked-ai` |
+
+On Linux a user service stops when you log out. Setup warns if so; to keep
+the gateway running, run `sudo loginctl enable-linger $USER` once.
+
+The front door is `none` or `tailscale-host`: the `tailscale` and
+`cloudflare` front doors are containers. Everything else, including keys,
+`config/config.toml` and the API, is the same as with Docker.
+
+After `git pull`, rerun `./setup` to reinstall and restart the gateway. An
+existing `.env` decides the mode: to move between Docker and `--no-docker`,
+stop the running gateway (`docker compose down`, or the stop command above),
+then rerun setup with `--force`, adding `--no-docker` for the native route.
+Setup refuses to start one while the other holds the port.
 
 ## Managing keys
 
@@ -372,7 +420,8 @@ again. Changes take effect without a restart.
 ```
 
 `./homecooked` runs `docker compose exec gateway homecooked-ai ...`, so the gateway
-must be running.
+must be running. [Without Docker](#without-docker) it runs
+`state/venv/bin/homecooked-ai --env-file .env ...` instead.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -396,6 +445,9 @@ tell them apart.
 | `config/config.toml` | no | Optional: backends, models, aliases and recipes. |
 | `state/keys.json` | no | Caller keys as hashes. Mode 600. |
 | `state/tailscale/` | no | Tailscale node state and the generated `serve.json`. |
+| `state/venv/` | no | [Without Docker](#without-docker): the installed gateway. |
+| `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. |
+| `gateway/uv.lock` | yes | Exact dependency versions for the installs without Docker. |
 | `secrets/ts-authkey`, `secrets/cf-tunnel-token` | no | Front-door credentials. Mode 600. Passed to containers as Compose secrets, not environment variables. |
 
 ### `.env`
@@ -404,6 +456,7 @@ tell them apart.
 |---|---|---|
 | `COMPOSE_PROFILES` | empty | Front-door container: empty (none, or this machine's Tailscale), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
 | `COMPOSE_FILE` | unset | On macOS setup sets it to `compose.yaml:compose.macos.yaml`; see [macOS](#macos). Docker Compose reads it directly. Leave it unset on Linux: an empty `COMPOSE_FILE=` makes Compose fail. |
+| `RUN_MODE` | `docker` | `native`: the gateway runs [without Docker](#without-docker), as a service of this machine. Written by setup. |
 | `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). On macOS `compose.macos.yaml` sets `0.0.0.0` inside the container. |
 | `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
 | `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`, as the gateway container sees it. On macOS setup writes `host.docker.internal` for a server on the Mac. Ignored when `config.toml` has `[[backends]]`. |
@@ -659,7 +712,9 @@ flock /var/lock/infer.lock ./run-benchmark.sh
 The lock is advisory: only programs that take it are kept out. The file must
 exist before the gateway starts (setup creates it), and the gateway's user
 must be able to open it. Compose mounts it into the container, so host and
-container share one lock. On macOS they do not; see [macOS](#macos).
+container share one lock. On macOS they do not; see [macOS](#macos). Without
+Docker the gateway uses the file directly, so on macOS too every program
+shares one lock.
 
 ### Limits
 
@@ -709,6 +764,9 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 | 502 `backend_unavailable` on macOS | `BACKEND_URL` must use `host.docker.internal`, not `127.0.0.1`, for a server on the Mac. Rerun `./setup --force`, or edit `.env`. |
 | macOS: the gateway runs but `127.0.0.1:8642` does not answer | `.env` lacks `COMPOSE_FILE=compose.yaml:compose.macos.yaml`, so host networking is used inside Docker's VM. Add it and run `docker compose up -d`. |
 | macOS: the gateway restarts and cannot find its files | The checkout is outside the folders Docker's VM shares (Colima: the home folder only). Move it into your home folder. |
+| Without Docker: setup says the port is already in use | Another gateway, often the Docker one, is running. Stop it (`docker compose down`) and rerun setup. |
+| Without Docker: the gateway does not start | See its log: `state/gateway.log` on macOS, `journalctl --user -u homecooked-ai` on Linux. |
+| Without Docker on Linux: the gateway stops when you log out | Run `sudo loginctl enable-linger $USER` once. |
 | Neither Linux nor macOS | Not supported. |
 
 ## How it compares

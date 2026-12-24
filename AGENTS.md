@@ -70,9 +70,11 @@ built to match it. This file adds only what the README does not say.
   does this for Linux and macOS; `HOMECOOKED_OS=Darwin` or `Linux` selects
   the platform setup assumes, and `HOMECOOKED_TAILSCALE` replaces the host's
   `tailscale` command with a stub (test hooks, not user settings). Never let
-  a test change the real host's Tailscale.
-- Gateway tests: `cd gateway && uv venv && uv pip install -e . pytest pytest-asyncio
-  && .venv/bin/pytest -q` (in-process fake backend, no network).
+  a test change the real host's Tailscale. The `--no-docker` cases put stub
+  `uv`, `systemctl` and `launchctl` first on `PATH` and point `HOME` at a
+  temporary folder; never let a test install or start a real service.
+- Gateway tests: `cd gateway && uv run pytest -q` (installs from `uv.lock`,
+  dev tools included; in-process fake backend, no network).
 - Cover the error table in the README: each status and `code` has a test.
 
 ## Repository rules

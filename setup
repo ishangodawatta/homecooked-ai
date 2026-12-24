@@ -30,7 +30,11 @@ Options:
   --key-name NAME          Name of the first caller key. Default: default.
   --force                  Rewrite .env and replace the keys file (both are
                            backed up first).
-  --no-start               Write files but do not start containers.
+  --no-docker              Run the gateway as a service of this machine
+                           (launchd on macOS, systemd --user on Linux)
+                           instead of in Docker. Needs uv. Front door: none
+                           or tailscale-host.
+  --no-start               Write files but do not start the gateway.
   --dry-run                Show what would be done; change nothing.
   -h, --help               Show this help.
 EOF
@@ -50,6 +54,7 @@ YES=0
 FORCE=0
 NO_START=0
 DRY_RUN=0
+NO_DOCKER=0
 FUNNEL=0
 BACKEND=""
 FRONT_DOOR=""
@@ -67,6 +72,7 @@ while [ "$#" -gt 0 ]; do
     --force) FORCE=1 ;;
     --no-start) NO_START=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --no-docker) NO_DOCKER=1 ;;
     --funnel) FUNNEL=1 ;;
     --backend) need_arg "$@"; BACKEND=$2; shift ;;
     --front-door) need_arg "$@"; FRONT_DOOR=$2; shift ;;
@@ -111,7 +117,6 @@ fi
 cd "$(dirname "$0")"
 ROOT=$(pwd)
 
-ENV_FILE=.env
 KEYS_FILE=state/keys.json
 TS_SECRET=secrets/ts-authkey
 CF_SECRET=secrets/cf-tunnel-token
@@ -184,7 +189,7 @@ list_models() {
 # macOS the gateway runs in a VM, so 127.0.0.1 and localhost on the Mac
 # become host.docker.internal. Other hosts are left as they are.
 container_url() {
-  if [ "$HOST_OS" = Darwin ]; then
+  if [ "$HOST_OS" = Darwin ] && [ "$NO_DOCKER" -eq 0 ]; then
     printf '%s' "$1" | sed -E 's#^(https?://)(127\.0\.0\.1|localhost)([:/]|$)#\1host.docker.internal\3#'
   else
     printf '%s' "$1"
@@ -236,8 +241,34 @@ write_secret() {
 step "Checking prerequisites"
 
 command -v curl >/dev/null 2>&1 || die "curl is required"
+
+ENV_FILE=.env
+# Without Docker: from the flag, or, when setup keeps an existing .env, from
+# its RUN_MODE (an .env from before RUN_MODE existed means Docker).
+if [ -f "$ENV_FILE" ] && [ "$FORCE" -eq 0 ]; then
+  kept_mode=$(sed -n 's/^RUN_MODE=//p' "$ENV_FILE" | tail -n 1)
+  if [ "$kept_mode" = native ]; then
+    NO_DOCKER=1
+  elif [ "$NO_DOCKER" -eq 1 ]; then
+    warn "--no-docker is ignored: the existing .env runs the gateway in Docker."
+    warn "Stop it (docker compose down), then rerun with --no-docker --force."
+    NO_DOCKER=0
+  fi
+fi
+
+if [ "$NO_DOCKER" -eq 1 ]; then
+  if command -v uv >/dev/null 2>&1; then
+    say "uv: ok (running without Docker)"
+  elif [ "$NO_START" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    die "--no-docker needs uv: https://docs.astral.sh/uv/getting-started/installation/"
+  else
+    warn "uv is not installed; it is needed to start homecooked-ai without Docker"
+  fi
+fi
 DOCKER_OK=1
-if ! command -v docker >/dev/null 2>&1; then
+if [ "$NO_DOCKER" -eq 1 ]; then
+  : # Docker is not used.
+elif ! command -v docker >/dev/null 2>&1; then
   DOCKER_OK=0
   warn "docker is not installed: https://docs.docker.com/engine/install/"
 elif ! docker compose version >/dev/null 2>&1; then
@@ -248,16 +279,18 @@ elif ! docker info >/dev/null 2>&1; then
   warn "the Docker daemon is not running, or this user may not use it"
 fi
 if [ "$DOCKER_OK" -eq 0 ] && [ "$NO_START" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-  die "Docker is needed to start homecooked-ai (or rerun with --no-start)"
+  die "Docker is needed to start homecooked-ai (or rerun with --no-docker or --no-start)"
 fi
-[ "$DOCKER_OK" -eq 1 ] && say "Docker and Compose: ok"
+[ "$NO_DOCKER" -eq 0 ] && [ "$DOCKER_OK" -eq 1 ] && say "Docker and Compose: ok"
 # HOMECOOKED_OS overrides the detected system, for tests only.
 HOST_OS=${HOMECOOKED_OS:-$(uname -s)}
 case "$HOST_OS" in
   Linux) ;;
   Darwin)
-    say "macOS: containers use bridge networking (compose.macos.yaml);"
-    say "       the backend runs natively and is reached at host.docker.internal."
+    if [ "$NO_DOCKER" -eq 0 ]; then
+      say "macOS: containers use bridge networking (compose.macos.yaml);"
+      say "       the backend runs natively and is reached at host.docker.internal."
+    fi
     ;;
   *) warn "only Linux and macOS are supported; see README.md, Troubleshooting" ;;
 esac
@@ -354,6 +387,12 @@ case "$FRONT_DOOR" in
   none|tailscale|tailscale-host|cloudflare) ;;
   *) die "COMPOSE_PROFILES in .env must be empty, tailscale or cloudflare, not: $FRONT_DOOR" ;;
 esac
+if [ "$NO_DOCKER" -eq 1 ]; then
+  case "$FRONT_DOOR" in
+    none|tailscale-host) ;;
+    *) die "without Docker the front door must be none or tailscale-host, not: $FRONT_DOOR" ;;
+  esac
+fi
 say "Front door: $FRONT_DOOR$([ "$FUNNEL" -eq 1 ] && printf ' (Funnel, public)')"
 
 # The host's Tailscale must be installed, running and logged in.
@@ -420,6 +459,8 @@ compose_profile() {
 }
 
 MACOS_COMPOSE_FILE=compose.yaml:compose.macos.yaml
+RUN_MODE=docker
+[ "$NO_DOCKER" -eq 1 ] && RUN_MODE=native
 
 if [ "$KEEP_ENV" -eq 1 ]; then
   say "Kept the existing .env."
@@ -428,9 +469,10 @@ elif [ "$DRY_RUN" -eq 1 ]; then
   dry "write .env from .env.example with:"
   say "  COMPOSE_PROFILES=$(compose_profile)"
   say "  TS_ON_HOST=$([ "$FRONT_DOOR" = tailscale-host ] && printf true || printf false)"
+  say "  RUN_MODE=$RUN_MODE"
   say "  BACKEND_URL=$BACKEND_URL"
   say "  TS_FUNNEL=$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
-  [ "$HOST_OS" = Darwin ] && say "  COMPOSE_FILE=$MACOS_COMPOSE_FILE"
+  [ "$HOST_OS" = Darwin ] && [ "$NO_DOCKER" -eq 0 ] && say "  COMPOSE_FILE=$MACOS_COMPOSE_FILE"
   [ -n "$LOCK_FILE_FLAG" ] && say "  LOCK_FILE=$LOCK_FILE_FLAG"
   [ -n "$CF_HOSTNAME" ] && say "  CF_HOSTNAME=$CF_HOSTNAME"
 else
@@ -444,9 +486,10 @@ else
   chmod 600 "$ENV_FILE.new"
   set_env "$ENV_FILE.new" COMPOSE_PROFILES "$(compose_profile)"
   set_env "$ENV_FILE.new" TS_ON_HOST "$([ "$FRONT_DOOR" = tailscale-host ] && printf true || printf false)"
+  set_env "$ENV_FILE.new" RUN_MODE "$RUN_MODE"
   set_env "$ENV_FILE.new" BACKEND_URL "$BACKEND_URL"
   set_env "$ENV_FILE.new" TS_FUNNEL "$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
-  [ "$HOST_OS" = Darwin ] && set_env "$ENV_FILE.new" COMPOSE_FILE "$MACOS_COMPOSE_FILE"
+  [ "$HOST_OS" = Darwin ] && [ "$NO_DOCKER" -eq 0 ] && set_env "$ENV_FILE.new" COMPOSE_FILE "$MACOS_COMPOSE_FILE"
   [ -n "$LOCK_FILE_FLAG" ] && set_env "$ENV_FILE.new" LOCK_FILE "$LOCK_FILE_FLAG"
   [ -n "$CF_HOSTNAME" ] && set_env "$ENV_FILE.new" CF_HOSTNAME "$CF_HOSTNAME"
   mv "$ENV_FILE.new" "$ENV_FILE"
@@ -469,7 +512,7 @@ LOCK_FILE=$(get_env "$ENV_FILE" LOCK_FILE)
 # Where the front-door containers find the gateway: loopback with host
 # networking on Linux, the gateway service name on the macOS bridge network.
 GATEWAY_FROM_FRONT_DOOR=127.0.0.1
-if [ "$HOST_OS" = Darwin ]; then
+if [ "$HOST_OS" = Darwin ] && [ "$NO_DOCKER" -eq 0 ]; then
   GATEWAY_FROM_FRONT_DOOR=gateway
   if [ "$KEEP_ENV" -eq 1 ] && [ "$(get_env "$ENV_FILE" COMPOSE_FILE)" != "$MACOS_COMPOSE_FILE" ]; then
     warn ".env has no COMPOSE_FILE=$MACOS_COMPOSE_FILE; add it, or rerun with --force"
@@ -601,25 +644,192 @@ ts_host_state() {
 TS_HOST_CMD="tailscale $(ts_host_mode) --bg --https=${TS_HTTPS_PORT} http://127.0.0.1:${GATEWAY_PORT}"
 TS_HOST_OFF="tailscale $(ts_host_mode) --https=${TS_HTTPS_PORT} off"
 
+# --- Without Docker: a service of this machine (--no-docker) ----------------
+
+# The gateway is installed from gateway/uv.lock into state/venv, outside the
+# source tree, and run from the repository root so the relative paths in .env
+# (state/keys.json, config/config.toml) resolve as they do in the container.
+VENV=$ROOT/state/venv
+GATEWAY_BIN=$VENV/bin/homecooked-ai
+SERVICE_LABEL=ai.homecooked.gateway
+SYSTEMD_UNIT=homecooked-ai.service
+
+native_service_file() {
+  if [ "$HOST_OS" = Darwin ]; then
+    printf '%s' "$HOME/Library/LaunchAgents/$SERVICE_LABEL.plist"
+  else
+    printf '%s' "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$SYSTEMD_UNIT"
+  fi
+}
+native_service_desc() {
+  if [ "$HOST_OS" = Darwin ]; then
+    printf 'launchd agent %s' "$SERVICE_LABEL"
+  else
+    printf 'systemd user service %s' "$SYSTEMD_UNIT"
+  fi
+}
+native_logs_hint() {
+  if [ "$HOST_OS" = Darwin ]; then
+    printf '%s' "$ROOT/state/gateway.log"
+  else
+    printf 'journalctl --user -u %s' "$SYSTEMD_UNIT"
+  fi
+}
+native_stop_cmd() {
+  if [ "$HOST_OS" = Darwin ]; then
+    printf 'launchctl bootout gui/%s/%s' "$(id -u)" "$SERVICE_LABEL"
+  else
+    printf 'systemctl --user disable --now %s' "$SYSTEMD_UNIT"
+  fi
+}
+# xml_escape TEXT: for paths written into the launchd plist.
+xml_escape() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'
+}
+
+# native_running: true when this machine's gateway service is loaded.
+native_running() {
+  if [ "$HOST_OS" = Darwin ]; then
+    command -v launchctl >/dev/null 2>&1 \
+      && launchctl print "gui/$(id -u)/$SERVICE_LABEL" >/dev/null 2>&1
+  else
+    command -v systemctl >/dev/null 2>&1 \
+      && systemctl --user is-active --quiet "$SYSTEMD_UNIT" 2>/dev/null
+  fi
+}
+
+# gateway_port_taken: true when something already answers on the gateway port.
+gateway_port_taken() {
+  curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$GATEWAY_PORT/health" 2>/dev/null
+}
+
+native_install() {
+  say "Installing the gateway into $VENV (uv sync, from gateway/uv.lock)"
+  UV_PROJECT_ENVIRONMENT=$VENV uv sync --project "$ROOT/gateway" --locked --no-dev --no-editable --quiet \
+    || die "uv sync failed; see the output above"
+  [ -x "$GATEWAY_BIN" ] || die "uv sync did not install $GATEWAY_BIN"
+}
+
+native_start() {
+  local file
+  file=$(native_service_file)
+  mkdir -p "$(dirname "$file")"
+  if [ "$HOST_OS" = Darwin ]; then
+    local root bin env log
+    root=$(xml_escape "$ROOT")
+    bin=$(xml_escape "$GATEWAY_BIN")
+    env=$(xml_escape "$ROOT/$ENV_FILE")
+    log=$(xml_escape "$ROOT/state/gateway.log")
+    cat > "$file.new" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by homecooked-ai ./setup --no-docker. Rerun setup to change it. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$SERVICE_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$bin</string>
+    <string>--env-file</string>
+    <string>$env</string>
+    <string>serve</string>
+  </array>
+  <key>WorkingDirectory</key><string>$root</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardOutPath</key><string>$log</string>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+EOF
+    mv "$file.new" "$file"
+    # Reload: stop the old copy if one is loaded, then load this one.
+    # bootout returns before launchd has removed the agent, and bootstrap
+    # fails with error 5 until it has, so wait for it to go (up to 10 s).
+    launchctl bootout "gui/$(id -u)/$SERVICE_LABEL" >/dev/null 2>&1 || true
+    local tries=0
+    while native_running && [ "$tries" -lt 20 ]; do
+      sleep 0.5
+      tries=$((tries + 1))
+    done
+    launchctl bootstrap "gui/$(id -u)" "$file" \
+      || die "launchctl could not load $file"
+  else
+    cat > "$file.new" <<EOF
+# Written by homecooked-ai ./setup --no-docker. Rerun setup to change it.
+[Unit]
+Description=homecooked-ai gateway
+After=network-online.target
+
+[Service]
+WorkingDirectory=$ROOT
+ExecStart="$GATEWAY_BIN" --env-file "$ROOT/$ENV_FILE" serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+    mv "$file.new" "$file"
+    systemctl --user daemon-reload || die "systemctl --user is not available; is this a systemd session?"
+    systemctl --user enable "$SYSTEMD_UNIT" >/dev/null 2>&1 \
+      || die "could not enable $SYSTEMD_UNIT; see: systemctl --user status $SYSTEMD_UNIT"
+    systemctl --user restart "$SYSTEMD_UNIT" \
+      || die "could not start $SYSTEMD_UNIT; see: $(native_logs_hint)"
+    if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+      warn "user services stop when you log out. To keep the gateway running, run:"
+      warn "  sudo loginctl enable-linger $(id -un)"
+    fi
+  fi
+  say "Started: $(native_service_desc) ($file)"
+}
+
 # --- 5. Start ---------------------------------------------------------------
 
 BASE_URL="http://127.0.0.1:$GATEWAY_PORT/v1"
 REMOTE_URL=""
 STARTED=0
 
+if [ "$NO_DOCKER" -eq 1 ]; then
+  START_CMD="./setup"
+  LOGS_HINT=$(native_logs_hint)
+else
+  START_CMD="docker compose up -d --build"
+  LOGS_HINT="docker compose logs gateway"
+fi
+
 if [ "$NO_START" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
   step "Starting"
   if [ "$DRY_RUN" -eq 1 ]; then
-    dry "run: docker compose up -d --build   (profile: $FRONT_DOOR)"
+    if [ "$NO_DOCKER" -eq 1 ]; then
+      dry "run: uv sync into $VENV (the gateway and its dependencies, from gateway/uv.lock)"
+      dry "write $(native_service_file) and start it"
+    else
+      dry "run: docker compose up -d --build   (profile: $FRONT_DOOR)"
+    fi
     [ "$FRONT_DOOR" = tailscale-host ] && dry "run, if this machine serves nothing yet: $TS_HOST_CMD"
   else
-    say "Not starting (--no-start). Start later with: docker compose up -d --build"
+    say "Not starting (--no-start). Start later with: $START_CMD"
     [ "$FRONT_DOOR" = tailscale-host ] && say "Then turn on the front door with: $TS_HOST_CMD"
   fi
 else
   step "Starting"
-  docker compose config -q || die "docker compose rejected compose.yaml or .env"
-  docker compose up -d --build
+  if [ "$NO_DOCKER" -eq 1 ]; then
+    # Rerunning restarts our own service; anything else on the port (such as
+    # the Docker gateway) would answer the health check in its place.
+    if ! native_running && gateway_port_taken; then
+      die "port $GATEWAY_PORT is already in use; if it is the Docker gateway, stop it with: docker compose down"
+    fi
+    native_install
+    native_start
+  else
+    if native_running; then
+      die "the gateway already runs without Docker ($(native_service_desc)); stop it with: $(native_stop_cmd)"
+    fi
+    docker compose config -q || die "docker compose rejected compose.yaml or .env"
+    docker compose up -d --build
+  fi
   STARTED=1
 
   printf 'Waiting for %s/health ' "http://127.0.0.1:$GATEWAY_PORT"
@@ -633,7 +843,7 @@ else
     sleep 2
   done
   printf '\n'
-  [ "$healthy" -eq 1 ] || die "the gateway did not become healthy; see: docker compose logs gateway"
+  [ "$healthy" -eq 1 ] || die "the gateway did not become healthy; see: $LOGS_HINT"
   say "Gateway is healthy."
 
   # --- 6. Test call ---------------------------------------------------------
@@ -643,7 +853,7 @@ else
         | curl -fsS -m 10 -o /dev/null -K - "$BASE_URL/models"; then
       say "Test call GET /v1/models with the new key: ok"
     else
-      warn "test call GET /v1/models failed; see: docker compose logs gateway"
+      warn "test call GET /v1/models failed; see: $LOGS_HINT"
     fi
   else
     say "Test call skipped: setup does not know the existing keys."
@@ -708,6 +918,11 @@ step "Summary"
 
 [ "$DRY_RUN" -eq 1 ] && say "Dry run: nothing was changed."
 say "Local base URL:  $BASE_URL"
+if [ "$NO_DOCKER" -eq 1 ]; then
+  say "Runs as:         $(native_service_desc), without Docker"
+  say "                 Logs: $LOGS_HINT"
+  say "                 Stop: $(native_stop_cmd)"
+fi
 if [ -n "$REMOTE_URL" ]; then
   say "Remote base URL: $REMOTE_URL"
 fi
@@ -754,7 +969,7 @@ fi
 
 if [ "$STARTED" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   say ""
-  say "Start with: docker compose up -d --build"
+  say "Start with: $START_CMD"
 fi
 say ""
 say "Manage keys: ./homecooked keys list | add NAME | revoke NAME"

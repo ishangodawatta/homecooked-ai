@@ -1,6 +1,14 @@
 #!/usr/bin/env sh
-# Run the homecooked-ai command line inside the running gateway container.
+# Run the homecooked-ai command line: inside the gateway container, or, when
+# setup ran with --no-docker (RUN_MODE=native in .env), from state/venv.
 # Example: ./homecooked keys add laptop --models gemma3-4b --rpm 30
 set -eu
 cd "$(dirname "$0")"
+if [ -f .env ] && [ "$(sed -n 's/^RUN_MODE=//p' .env | tail -n 1)" = native ]; then
+  [ -x state/venv/bin/homecooked-ai ] || {
+    echo "error: state/venv is missing; run ./setup first" >&2
+    exit 1
+  }
+  exec state/venv/bin/homecooked-ai --env-file .env "$@"
+fi
 exec docker compose exec gateway homecooked-ai "$@"

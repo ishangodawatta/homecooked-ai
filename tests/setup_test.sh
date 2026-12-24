@@ -5,14 +5,18 @@
 # temporary copy of the repository, against a stub OpenAI-compatible backend
 # on a free local port. HOMECOOKED_OS selects the platform, so both platforms
 # are tested on either machine. The tailscale-host cases run the start path
-# with stub docker and tailscale commands (HOMECOOKED_TAILSCALE), the stub
-# backend standing in for the gateway's /health. Nothing here calls a real
-# model server, starts containers or changes this machine's Tailscale.
+# with stub docker and tailscale commands (HOMECOOKED_TAILSCALE), and the
+# --no-docker cases with stub uv, systemctl and launchctl and a throwaway
+# HOME, the stub backend standing in for the gateway's /health. Nothing here
+# calls a real model server, starts containers or services, or changes this
+# machine's Tailscale.
 
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/homecooked-setup-test.XXXXXX")
+# Resolve the path as setup's own pwd will see it: TMPDIR ends in a slash
+# on macOS, and /var there is a link to /private/var.
+WORK=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/homecooked-setup-test.XXXXXX")" && pwd -P)
 PASS=0
 FAIL=0
 STUB_PID=""
@@ -75,7 +79,7 @@ fresh_copy() {
   mkdir -p "$dir"
   git -C "$REPO" ls-files -z | (cd "$REPO" && xargs -0 tar -cf -) | tar -xf - -C "$dir"
   # Include uncommitted copies of the files under test.
-  cp "$REPO/setup" "$REPO/compose.yaml" "$dir/"
+  cp "$REPO/setup" "$REPO/compose.yaml" "$REPO/homecooked" "$dir/"
   [ -f "$REPO/compose.macos.yaml" ] && cp "$REPO/compose.macos.yaml" "$dir/"
   printf '%s' "$dir"
 }
@@ -240,6 +244,160 @@ d=$(fresh_copy ts-host-dry)
 OUT=$(ts_setup "$d" --dry-run --front-door tailscale-host --backend "$STUB_URL")
 check "tailscale-host dry run: shows the command" contains "$OUT" "would run, if this machine serves nothing yet: tailscale serve --bg"
 check "tailscale-host dry run: tailscale serve not called" log_is ""
+
+# --- --no-docker: stub uv, systemctl, launchctl and a throwaway HOME ----------
+
+mkdir -p "$WORK/nbin"
+# Stub docker that records calls, to show the native route never uses it.
+cat > "$WORK/nbin/docker" <<'EOF'
+#!/bin/sh
+printf 'docker %s\n' "$*" >> "$NATIVE_LOG"
+exit 0
+EOF
+# Stub uv: "sync" makes a fake gateway command in UV_PROJECT_ENVIRONMENT.
+cat > "$WORK/nbin/uv" <<'EOF'
+#!/bin/sh
+printf 'uv %s\n' "$*" >> "$NATIVE_LOG"
+if [ "$1" = sync ]; then
+  mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
+  printf '#!/bin/sh\nprintf "gateway %%s\\n" "$*"\n' > "$UV_PROJECT_ENVIRONMENT/bin/homecooked-ai"
+  chmod +x "$UV_PROJECT_ENVIRONMENT/bin/homecooked-ai"
+fi
+EOF
+# Stub systemctl and launchctl. NATIVE_ACTIVE=1: the service counts as running.
+cat > "$WORK/nbin/systemctl" <<'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "$NATIVE_LOG"
+case "$*" in *is-active*) [ "${NATIVE_ACTIVE:-0}" = 1 ] ;; esac
+EOF
+cat > "$WORK/nbin/launchctl" <<'EOF'
+#!/bin/sh
+printf 'launchctl %s\n' "$*" >> "$NATIVE_LOG"
+# Like launchd, bootout returns before the agent is gone: print still finds
+# it twice more, and bootstrap fails with error 5 until it is gone.
+gone="$NATIVE_LOG.bootout"
+case "$1" in
+  bootout) echo 2 > "$gone" ;;
+  print)
+    if [ -f "$gone" ]; then
+      n=$(cat "$gone"); [ "$n" -gt 0 ] || exit 1
+      echo $((n - 1)) > "$gone"; exit 0
+    fi
+    [ "${NATIVE_ACTIVE:-0}" = 1 ] ;;
+  bootstrap)
+    if [ -f "$gone" ] && [ "$(cat "$gone")" -gt 0 ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+    fi
+    rm -f "$gone" ;;
+esac
+EOF
+cat > "$WORK/nbin/loginctl" <<'EOF'
+#!/bin/sh
+echo yes
+EOF
+chmod +x "$WORK/nbin/"*
+export NATIVE_LOG="$WORK/native.log"
+
+# native_setup DIR OS ARGS...: setup with the stubs and HOME in the work folder.
+native_setup() {
+  local dir=$1 os=$2; shift 2
+  : > "$NATIVE_LOG"; rm -f "$NATIVE_LOG.bootout"
+  (cd "$dir" && env -u XDG_CONFIG_HOME PATH="$WORK/nbin:$PATH" HOME="$dir.home" \
+    HOMECOOKED_OS="$os" bash ./setup --yes "$@" 2>&1)
+}
+# native_prepare DIR OS ARGS...: write .env with --no-start, then point the
+# gateway port at the stub backend, which stands in for /health.
+native_prepare() {
+  local dir=$1 os=$2; shift 2
+  native_setup "$dir" "$os" --no-start --no-docker --backend "$STUB_URL" "$@" >/dev/null
+  sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$dir/.env" && rm -f "$dir/.env.orig"
+}
+called() { grep -qF -- "$1" "$NATIVE_LOG"; }
+
+# 15. Linux, --no-start: .env records the mode; nothing is installed or started.
+d=$(fresh_copy native-linux)
+OUT=$(native_setup "$d" Linux --no-start --no-docker --backend "$STUB_URL")
+check "no-docker Linux --no-start: setup exits 0" [ $? -eq 0 ]
+check "no-docker: RUN_MODE=native" env_is "$d" RUN_MODE native
+check "no-docker Linux: .env does not set COMPOSE_FILE" not_set "$d" COMPOSE_FILE
+check "no-docker --no-start: uv, systemctl and docker not called" [ ! -s "$NATIVE_LOG" ]
+check "no-docker --no-start: says to rerun setup" contains "$OUT" "Start later with: ./setup"
+
+# 16. Linux start: installs from the lock file, writes and starts the unit.
+sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$d/.env" && rm -f "$d/.env.orig"
+OUT=$(NATIVE_ACTIVE=1 native_setup "$d" Linux)
+check "no-docker Linux start: setup exits 0" [ $? -eq 0 ]
+check "no-docker Linux start: uv sync from the lock file, no dev tools" called "uv sync --project $d/gateway --locked --no-dev --no-editable"
+UNIT="$d.home/.config/systemd/user/homecooked-ai.service"
+check "no-docker Linux start: unit file written" [ -f "$UNIT" ]
+check "no-docker Linux start: unit runs the gateway with the .env" grep -qF "ExecStart=\"$d/state/venv/bin/homecooked-ai\" --env-file \"$d/.env\" serve" "$UNIT"
+check "no-docker Linux start: unit runs from the repository root" grep -qxF "WorkingDirectory=$d" "$UNIT"
+check "no-docker Linux start: service enabled and restarted" sh -c 'grep -q "systemctl --user enable homecooked-ai.service" "$1" && grep -q "systemctl --user restart homecooked-ai.service" "$1"' _ "$NATIVE_LOG"
+check "no-docker Linux start: docker never called" sh -c '! grep -q "^docker" "$1"' _ "$NATIVE_LOG"
+check "no-docker Linux start: health check passed" contains "$OUT" "Gateway is healthy."
+check "no-docker Linux start: summary names the service and how to stop it" contains "$OUT" "systemctl --user disable --now homecooked-ai.service"
+
+# 17. ./homecooked runs the installed command with the .env, not docker.
+OUT=$(cd "$d" && PATH="$WORK/nbin:$PATH" sh ./homecooked keys list 2>&1)
+check "no-docker: ./homecooked uses state/venv and --env-file" [ "$OUT" = "gateway --env-file .env keys list" ]
+
+# 18. Something else holds the port (the stub, standing in for the Docker
+#     gateway) and our service is not running: refuse to start.
+OUT=$(NATIVE_ACTIVE=0 native_setup "$d" Linux)
+check "no-docker, port taken: setup fails" [ $? -ne 0 ]
+check "no-docker, port taken: says why" contains "$OUT" "is already in use"
+check "no-docker, port taken: nothing installed" sh -c '! grep -q "^uv sync" "$1"' _ "$NATIVE_LOG"
+
+# 19. macOS start: the backend stays on 127.0.0.1 and a launchd agent is loaded.
+d=$(fresh_copy native-mac)
+native_prepare "$d" Darwin
+check "no-docker macOS: BACKEND_URL stays on 127.0.0.1" env_is "$d" BACKEND_URL "$STUB_URL"
+check "no-docker macOS: .env does not set COMPOSE_FILE" not_set "$d" COMPOSE_FILE
+OUT=$(NATIVE_ACTIVE=1 native_setup "$d" Darwin --lock-file "$WORK/gpu.lock")
+check "no-docker macOS start: setup exits 0" [ $? -eq 0 ]
+PLIST="$d.home/Library/LaunchAgents/ai.homecooked.gateway.plist"
+check "no-docker macOS start: plist written" [ -f "$PLIST" ]
+check "no-docker macOS start: plist passes the .env" grep -qF "<string>$d/.env</string>" "$PLIST"
+check "no-docker macOS start: agent loaded" called "launchctl bootstrap gui/"
+check "no-docker macOS: no warning about the Docker VM and locks" sh -c '! printf "%s" "$1" | grep -q "does not pass file locks"' _ "$OUT"
+if command -v plutil >/dev/null 2>&1; then
+  check "no-docker macOS start: plist is valid" plutil -lint -s "$PLIST"
+fi
+# The agent is loaded: setup unloads it, waits for launchd to let it go,
+# then loads it again (a bootstrap straight after bootout fails).
+OUT=$(NATIVE_ACTIVE=1 native_setup "$d" Darwin)
+check "no-docker macOS rerun while loaded: setup exits 0" [ $? -eq 0 ]
+check "no-docker macOS rerun: agent unloaded, then loaded again" \
+  sh -c 'grep -q "^launchctl bootout" "$1" && tail -n 3 "$1" | grep -q "^launchctl bootstrap"' _ "$NATIVE_LOG"
+
+# 20. Container front doors need Docker.
+d=$(fresh_copy native-ts)
+OUT=$(native_setup "$d" Linux --no-start --no-docker --backend "$STUB_URL" --front-door tailscale --ts-authkey-file "$TS_KEY_FILE")
+check "no-docker with a container front door: setup fails" [ $? -ne 0 ]
+check "no-docker with a container front door: says why" contains "$OUT" "without Docker the front door must be none or tailscale-host"
+check "no-docker with a container front door: no .env" [ ! -e "$d/.env" ]
+
+# 21. A kept Docker .env wins over --no-docker, with a warning.
+d=$(fresh_copy native-kept-docker)
+native_setup "$d" Linux --no-start --backend "$STUB_URL" >/dev/null
+OUT=$(native_setup "$d" Linux --no-start --no-docker)
+check "kept Docker .env: --no-docker ignored with a warning" contains "$OUT" "--no-docker is ignored"
+check "kept Docker .env: RUN_MODE stays docker" env_is "$d" RUN_MODE docker
+
+# 22. Docker mode while the native service runs: refuse to start.
+sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$d/.env" && rm -f "$d/.env.orig"
+OUT=$(NATIVE_ACTIVE=1 native_setup "$d" Linux)
+check "Docker mode, native service running: setup fails" [ $? -ne 0 ]
+check "Docker mode, native service running: says how to stop it" contains "$OUT" "already runs without Docker"
+OUT=$(NATIVE_ACTIVE=0 native_setup "$d" Linux --no-docker)
+check "kept Docker .env, --no-docker: starts with Docker" called "docker compose up -d --build"
+check "kept Docker .env, --no-docker: no native install" sh -c '! grep -q "^uv sync" "$1"' _ "$NATIVE_LOG"
+
+# 23. Dry run: says what it would do, changes nothing.
+d=$(fresh_copy native-dry)
+OUT=$(native_setup "$d" Linux --dry-run --no-docker --backend "$STUB_URL")
+check "no-docker dry run: shows the install" contains "$OUT" "would run: uv sync"
+check "no-docker dry run: nothing written or run" sh -c '[ ! -e "$1/.env" ] && [ ! -e "$1.home" ] && [ ! -s "$2" ]' _ "$d" "$NATIVE_LOG"
 
 # 7. The macOS override merges with compose.yaml (needs the docker CLI only).
 if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then

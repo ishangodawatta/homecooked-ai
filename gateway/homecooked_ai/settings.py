@@ -1,9 +1,36 @@
-"""Settings read from the environment (.env through Docker Compose)."""
+"""Settings read from the environment (.env through Docker Compose, or
+through --env-file when the gateway runs without Docker)."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+
+
+def load_env_file(path: str) -> None:
+    """Put KEY=VALUE lines from path into os.environ.
+
+    Follows the parts of Docker Compose's env_file format that .env uses:
+    blank lines and lines starting with # are skipped, an optional "export "
+    prefix is dropped, and one pair of matching quotes around a value is
+    removed. Values are not expanded. As with Compose, the file wins over
+    variables already set, so the gateway sees the same settings either way.
+    """
+    with open(path, encoding="utf-8") as f:
+        for number, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            name, sep, value = line.partition("=")
+            name = name.strip()
+            if not sep or not name.replace("_", "").isalnum() or name[0].isdigit():
+                raise ValueError(f"{path}:{number}: expected KEY=VALUE")
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            os.environ[name] = value
 
 
 def _int(name: str, default: int) -> int:

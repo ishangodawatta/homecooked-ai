@@ -289,3 +289,50 @@ async def test_backend_timeout_504(h):
     r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
     assert r.status_code == 504 and r.json()["error"]["code"] == "backend_timeout"
     assert h.gw.scheduler.slots["backend"].running == 0
+
+
+def test_env_file_sets_settings_like_compose(tmp_path, monkeypatch):
+    from homecooked_ai.settings import Settings, load_env_file
+    for name in ("GATEWAY_PORT", "BACKEND_URL", "LOCK_FILE", "LOG_FORMAT", "MAX_QUEUE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOG_FORMAT", "text")
+    env = tmp_path / ".env"
+    env.write_text(
+        "# comment\n\n"
+        "GATEWAY_PORT=9000\n"
+        "export BACKEND_URL=\"http://127.0.0.1:1/v1\"\n"
+        "LOCK_FILE=\n"
+        "LOG_FORMAT='json'\n"
+        "MAX_QUEUE = 7\n"
+        "BACKEND_API_KEY=a=b$HOME\n"
+    )
+    monkeypatch.delenv("BACKEND_API_KEY", raising=False)
+    load_env_file(str(env))
+    s = Settings.from_env()
+    assert s.port == 9000
+    assert s.backend_url == "http://127.0.0.1:1/v1"
+    assert s.lock_file == ""
+    assert s.log_format == "json"  # the file wins, as in Compose
+    assert s.max_queue == 7
+    assert s.backend_api_key == "a=b$HOME"  # not expanded, split on the first =
+
+
+def test_env_file_rejects_bad_lines(tmp_path):
+    from homecooked_ai.settings import load_env_file
+    env = tmp_path / ".env"
+    for bad in ("JUST_A_NAME\n", "BAD-NAME=1\n", "1X=1\n"):
+        env.write_text(bad)
+        with pytest.raises(ValueError, match=":1: expected KEY=VALUE"):
+            load_env_file(str(env))
+
+
+def test_cli_env_file_points_keys_at_the_file(tmp_path, monkeypatch, capsys):
+    from homecooked_ai.cli import main
+    monkeypatch.delenv("KEYS_FILE", raising=False)
+    env = tmp_path / ".env"
+    env.write_text(f"KEYS_FILE={tmp_path / 'k.json'}\n")
+    assert main(["--env-file", str(env), "keys", "add", "mac"]) == 0
+    assert (tmp_path / "k.json").exists()
+    capsys.readouterr()
+    assert main(["--env-file", str(tmp_path / "missing"), "keys", "list"]) == 1
+    assert "error:" in capsys.readouterr().err
