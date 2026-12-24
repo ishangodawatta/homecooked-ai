@@ -549,6 +549,7 @@ Every response carries `X-Request-Id`; responses to queued work also carry
 | Method and path | Key | Purpose |
 |---|---|---|
 | `POST /v1/chat/completions` | yes | OpenAI chat completions, streaming or not. |
+| `POST /v1/responses` | yes | OpenAI Responses API, streaming or not, where the backend offers it. |
 | `GET /v1/models` | yes | Models this key may use. |
 | `POST /v1/jobs` | yes | Submit a chat completion to run in the background. |
 | `GET /v1/jobs/{id}` | yes | Status and result of a background job. |
@@ -574,6 +575,20 @@ server-sent events) is returned unchanged. Errors the backend returns, such as
 
 A streaming request holds its slot until the stream ends or the caller
 disconnects. Nothing is sent while the request waits in the queue.
+
+### `POST /v1/responses`
+
+The same as [`POST /v1/chat/completions`](#post-v1chatcompletions) for the
+OpenAI Responses API, the newer of OpenAI's two APIs: the same key and model
+checks, the same queue, lock and limits, and the body and response passed
+through unchanged except for `model` and recipes. A recipe sets the Responses
+API's fields: its system prompt goes first in `instructions` (followed by any
+`instructions` in the request), and its schema becomes `text.format`. The log
+line reads `usage.input_tokens` and `usage.output_tokens`.
+
+The backend must offer `/v1/responses` itself; the gateway does not translate
+between the two APIs. Recent Ollama versions do. A backend without it answers
+404, which is passed through.
 
 ### `GET /v1/models`
 
