@@ -23,6 +23,9 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+# A regular file: a here-string on /dev/stdin is a pipe in newer bash, not a file.
+TS_KEY_FILE=$WORK/tskey
+printf 'tskey-test\n' > "$TS_KEY_FILE"
 
 # --- Stub backend -----------------------------------------------------------
 
@@ -87,14 +90,14 @@ contains() { printf '%s' "$1" | grep -qF -- "$2"; }
 #    of the backend; serve.json proxies to the gateway service.
 d=$(fresh_copy mac-no-start)
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --no-start \
-  --backend "$STUB_URL" --front-door tailscale --ts-authkey-file /dev/stdin <<< "tskey-test" 2>&1)
+  --backend "$STUB_URL" --front-door tailscale --ts-authkey-file "$TS_KEY_FILE" 2>&1)
 check "macOS: setup exits 0" [ $? -eq 0 ]
 check "macOS: COMPOSE_FILE selects the macOS override" env_is "$d" COMPOSE_FILE compose.yaml:compose.macos.yaml
 check "macOS: BACKEND_URL uses host.docker.internal" env_is "$d" BACKEND_URL "http://host.docker.internal:$STUB_PORT/v1"
 check "macOS: setup lists the backend's models through 127.0.0.1" contains "$OUT" "stub-model"
 check "macOS: serve.json proxies to the gateway service" grep -q '"Proxy": "http://gateway:8642"' "$d/state/tailscale/serve.json"
 check "macOS: GATEWAY_HOST in .env stays 127.0.0.1" env_is "$d" GATEWAY_HOST 127.0.0.1
-check "macOS: .env is mode 600" [ "$(stat -f %Lp "$d/.env" 2>/dev/null || stat -c %a "$d/.env")" = 600 ]
+check "macOS: .env is mode 600" [ "$(stat -c %a "$d/.env" 2>/dev/null || stat -f %Lp "$d/.env")" = 600 ]
 
 # 2. macOS, rerun: .env is kept and no warning about COMPOSE_FILE appears.
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --no-start 2>&1)
@@ -121,7 +124,7 @@ check "macOS remote backend: URL kept" env_is "$d" BACKEND_URL http://192.0.2.10
 # 6. Linux, --no-start: unchanged behaviour.
 d=$(fresh_copy linux-no-start)
 OUT=$(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start \
-  --backend "$STUB_URL" --front-door tailscale --ts-authkey-file /dev/stdin <<< "tskey-test" 2>&1)
+  --backend "$STUB_URL" --front-door tailscale --ts-authkey-file "$TS_KEY_FILE" 2>&1)
 check "Linux: setup exits 0" [ $? -eq 0 ]
 check "Linux: COMPOSE_FILE in .env is empty" env_is "$d" COMPOSE_FILE ""
 check "Linux: BACKEND_URL unchanged" env_is "$d" BACKEND_URL "$STUB_URL"
