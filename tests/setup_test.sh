@@ -14,7 +14,9 @@
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/homecooked-setup-test.XXXXXX")
+# Resolve the path as setup's own pwd will see it: TMPDIR ends in a slash
+# on macOS, and /var there is a link to /private/var.
+WORK=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/homecooked-setup-test.XXXXXX")" && pwd -P)
 PASS=0
 FAIL=0
 STUB_PID=""
