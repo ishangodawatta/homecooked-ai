@@ -239,9 +239,12 @@ write_secret() {
 # ts_funnel_allowed: true when the tailnet policy lets this machine use Funnel.
 # Tailscale lists the machine's permissions in "status --json": Funnel shows
 # as the "funnel" attribute and its allowed ports.
+# The status is read first: with pipefail, grep -q stopping early can make
+# the writer fail on a closed pipe, and the check fail although it matched.
 ts_funnel_allowed() {
-  "$TAILSCALE" status --json --peers=false 2>/dev/null \
-    | grep -qE '"funnel"[[:space:]]*:|/cap/funnel-ports'
+  local status
+  status=$("$TAILSCALE" status --json --peers=false 2>/dev/null) || return 1
+  grep -qE '"funnel"[[:space:]]*:|/cap/funnel-ports' <<< "$status"
 }
 
 # funnel_instructions WHO: the one-time change in the tailnet policy.
