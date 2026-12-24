@@ -652,13 +652,20 @@ ts_host_mode() {
   if [ "$FUNNEL" -eq 1 ]; then printf funnel; else printf serve; fi
 }
 
-# ts_host_state: empty, ours (already proxies this port to the gateway) or
-# other (some other serve or funnel configuration exists).
+# ts_host_state: for TS_HTTPS_PORT only: empty (nothing serves that port),
+# ours (it already proxies to the gateway) or other (something else serves
+# it). Other ports, such as another app on 443, are left alone either way.
 ts_host_state() {
   local cfg
   cfg=$("$TAILSCALE" serve status --json 2>/dev/null | tr -d ' \t\r\n') || cfg=""
   case "$cfg" in
     ""|"{}") printf empty; return ;;
+  esac
+  # The port's TCP entry is "PORT":{...}; the leading quote keeps 443 from
+  # matching 8443, and Web entries ("host:PORT") from matching at all.
+  case "$cfg" in
+    *"\"$TS_HTTPS_PORT\":{"*) ;;
+    *) printf empty; return ;;
   esac
   case "$cfg" in
     *"\"$TS_HTTPS_PORT\":{\"HTTPS\":true}"*"\"Proxy\":\"http://127.0.0.1:$GATEWAY_PORT\""*) ;;
@@ -895,12 +902,12 @@ else
     if [ "$state" = ours ]; then
       say "This machine's Tailscale already serves the gateway: kept."
     elif [ "$state" = empty ] || [ "$FORCE" -eq 1 ]; then
-      [ "$state" = other ] && warn "--force: changing this machine's existing Tailscale serve configuration"
+      [ "$state" = other ] && warn "--force: replacing what this machine's Tailscale serves on port $TS_HTTPS_PORT"
       "$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" >/dev/null \
         || die "'$TS_HOST_CMD' failed; see 'tailscale $(ts_host_mode) status'"
       say "Turned on: $TS_HOST_CMD"
     else
-      warn "this machine's Tailscale already serves something else; setup left it alone."
+      warn "this machine's Tailscale already serves something else on port $TS_HTTPS_PORT; setup left it alone."
       warn "Check with 'tailscale serve status', then run: $TS_HOST_CMD"
       warn "or rerun setup with --force to let it do so."
     fi
