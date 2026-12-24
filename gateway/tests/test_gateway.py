@@ -336,3 +336,81 @@ def test_cli_env_file_points_keys_at_the_file(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert main(["--env-file", str(tmp_path / "missing"), "keys", "list"]) == 1
     assert "error:" in capsys.readouterr().err
+
+
+RESPONSES = "/v1/responses"
+
+
+def resp_msg(model="m1", **extra):
+    return {"model": model, "input": [{"role": "user", "content": [
+        {"type": "input_text", "text": "SECRET-PROMPT"},
+        {"type": "input_image", "image_url": "data:image/png;base64,SECRETIMAGE"}]}], **extra}
+
+
+async def test_responses_passes_through_unchanged(h):
+    key = h.key()
+    body = resp_msg(text={"format": {"type": "json_schema", "name": "r", "schema": {}}},
+                    store=False, unknown_field={"kept": True})
+    r = await h.client.post(RESPONSES, json=body, headers=h.auth(key))
+    assert r.status_code == 200
+    assert h.backend.paths[-1] == "/v1/responses"
+    assert h.backend.received[-1] == body
+    assert r.json()["output"][0]["content"][0]["text"] == "ok"
+    assert r.headers["x-request-id"].startswith("req_") and "x-queue-wait-ms" in r.headers
+    line = h.log_lines[-1]
+    assert "path=/v1/responses" in line and "tokens_in=5" in line and "tokens_out=2" in line
+    joined = "\n".join(h.log_lines)
+    assert "SECRET" not in joined and key not in joined
+
+
+async def test_responses_streaming_is_relayed(h):
+    key = h.key()
+    r = await h.client.post(RESPONSES, json=resp_msg(stream=True), headers=h.auth(key))
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert "event: response.output_text.delta" in r.text and "response.completed" in r.text
+
+
+async def test_responses_shares_checks_with_chat(make):
+    h = await make()
+    key = h.key(models=["m1"])
+    r = await h.client.post(RESPONSES, json=resp_msg())
+    assert r.status_code == 401
+    r = await h.client.post(RESPONSES, json=resp_msg("nope"), headers=h.auth(key))
+    assert r.status_code == 404 and r.json()["error"]["code"] == "model_not_found"
+    r = await h.client.post(RESPONSES, json=resp_msg("m2"), headers=h.auth(key))
+    assert r.status_code == 403
+    r = await h.client.post(RESPONSES, content=b"{", headers=h.auth(key))
+    assert r.status_code == 400
+    h.backend.fail_status = 422
+    r = await h.client.post(RESPONSES, json=resp_msg(), headers=h.auth(key))
+    assert r.status_code == 422 and r.json()["error"]["code"] == "bad"
+
+
+async def test_responses_waits_in_the_same_queue_as_chat(make):
+    h = await make(max_concurrency=1)
+    key = h.key()
+    h.backend.delay = 0.3
+    await asyncio.gather(
+        h.client.post(CHAT, json=msg(), headers=h.auth(key)),
+        h.client.post(RESPONSES, json=resp_msg(), headers=h.auth(key)))
+    assert h.backend.max_running == 1
+
+
+async def test_responses_recipe_uses_instructions_and_text_format(make):
+    h = await make(config={
+        "backends": [{"name": "ollama", "url": "http://backend/v1"}],
+        "models": [{"name": "v", "backend": "ollama", "backend_model": "m1"}],
+        "recipes": [{"name": "colour", "model": "v", "system_prompt": "Say a colour.",
+                     "schema": '{"type": "object"}'}]})
+    key = h.key()
+    r = await h.client.post(RESPONSES, json=resp_msg("colour", instructions="Be brief.",
+                                                     text={"verbosity": "low"}),
+                            headers=h.auth(key))
+    assert r.status_code == 200
+    sent = h.backend.received[-1]
+    assert sent["model"] == "m1"
+    assert sent["instructions"] == "Say a colour.\n\nBe brief."
+    assert sent["text"] == {"verbosity": "low", "format": {
+        "type": "json_schema", "name": "colour", "schema": {"type": "object"}, "strict": True}}
+    assert "messages" not in sent and "response_format" not in sent

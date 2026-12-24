@@ -26,6 +26,7 @@ class FakeBackend:
         self.running = 0
         self.max_running = 0
         self.fail_status: int | None = None
+        self.paths: list[str] = []
 
     def app(self) -> Starlette:
         async def models(request: Request):
@@ -59,8 +60,31 @@ class FakeBackend:
                                  "usage": {"prompt_tokens": 3, "completion_tokens": 1},
                                  "echo": body})
 
+        async def responses(request: Request):
+            body = await request.json()
+            self.received.append(body)
+            self.paths.append("/v1/responses")
+            if self.fail_status:
+                return JSONResponse({"error": {"message": "bad", "type": "invalid_request_error",
+                                               "param": None, "code": "bad"}},
+                                    status_code=self.fail_status)
+            if body.get("stream"):
+                async def events():
+                    yield ("event: response.output_text.delta\n"
+                           f"data: {json.dumps({'type': 'response.output_text.delta', 'delta': 'a'})}\n\n")
+                    yield ("event: response.completed\n"
+                           f"data: {json.dumps({'type': 'response.completed'})}\n\n")
+                return StreamingResponse(events(), media_type="text/event-stream")
+            return JSONResponse({"id": "resp_1", "object": "response", "model": body["model"],
+                                 "status": "completed",
+                                 "output": [{"type": "message", "role": "assistant",
+                                             "content": [{"type": "output_text", "text": "ok"}]}],
+                                 "usage": {"input_tokens": 5, "output_tokens": 2,
+                                           "total_tokens": 7}})
+
         return Starlette(routes=[Route("/v1/models", models),
-                                 Route("/v1/chat/completions", chat, methods=["POST"])])
+                                 Route("/v1/chat/completions", chat, methods=["POST"]),
+                                 Route("/v1/responses", responses, methods=["POST"])])
 
 
 class Harness:

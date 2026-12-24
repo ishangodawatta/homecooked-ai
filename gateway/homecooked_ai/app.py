@@ -65,6 +65,12 @@ class Job:
                 "result": self.result, "error": self.error}
 
 
+# The OpenAI-compatible endpoints passed through, as paths under the backend's
+# base URL: Chat Completions and the newer Responses API.
+CHAT = "chat/completions"
+RESPONSES = "responses"
+
+
 @dataclass
 class Prepared:
     key: Key
@@ -73,6 +79,7 @@ class Prepared:
     body: dict
     bytes_in: int
     stream: bool
+    api: str = CHAT
 
 
 @dataclass
@@ -133,7 +140,7 @@ class Gateway:
             chunks.append(chunk)
         return b"".join(chunks)
 
-    async def prepare(self, request: Request, key: Key) -> Prepared:
+    async def prepare(self, request: Request, key: Key, api: str = CHAT) -> Prepared:
         raw = await self.read_body(request)
         try:
             body = json.loads(raw)
@@ -157,14 +164,27 @@ class Gateway:
         self.rate_limit(key)
         body["model"] = resolved.backend_model
         recipe = resolved.recipe
-        if recipe:
+        if recipe and api == RESPONSES:
+            # The same recipe in the Responses API's terms: instructions and
+            # text.format. The recipe's prompt comes first, as with Chat.
+            if recipe.system_prompt:
+                given = body.get("instructions")
+                body["instructions"] = (f"{recipe.system_prompt}\n\n{given}"
+                                        if isinstance(given, str) and given
+                                        else recipe.system_prompt)
+            if recipe.schema is not None:
+                text = body.get("text") if isinstance(body.get("text"), dict) else {}
+                body["text"] = {**text, "format": {
+                    "type": "json_schema", "name": recipe.name,
+                    "schema": recipe.schema, "strict": True}}
+        elif recipe:
             if recipe.system_prompt:
                 body["messages"] = [{"role": "system", "content": recipe.system_prompt},
                                     *(body.get("messages") or [])]
             if recipe.schema is not None:
                 body["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": recipe.name, "schema": recipe.schema, "strict": True}}
-        return Prepared(key, model, resolved, body, len(raw), bool(body.get("stream")))
+        return Prepared(key, model, resolved, body, len(raw), bool(body.get("stream")), api)
 
     # --- Running a job -------------------------------------------------------
 
@@ -203,7 +223,7 @@ class Gateway:
         if backend.api_key:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
-            "POST", f"{backend.url}/chat/completions", headers=headers,
+            "POST", f"{backend.url}/{p.api}", headers=headers,
             content=json.dumps(p.body).encode(),
             timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
 
@@ -242,8 +262,11 @@ class Gateway:
         if content:
             with contextlib.suppress(ValueError, AttributeError, TypeError):
                 usage = json.loads(content).get("usage") or {}
-                tokens_in = usage.get("prompt_tokens")
-                tokens_out = usage.get("completion_tokens")
+                # Chat Completions names, then the Responses API's.
+                tokens_in = usage.get("prompt_tokens", usage.get("input_tokens"))
+                tokens_out = usage.get("completion_tokens", usage.get("output_tokens"))
+        if not path and p:
+            path = f"/v1/{p.api}"
         self.log.emit(
             "info", "request", id=rid, path=path or None,
             key=key.name if key else None,
@@ -281,14 +304,20 @@ def _rid() -> str:
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def chat(request: Request) -> Response:
+        return await relay_api(request, CHAT)
+
+    async def responses(request: Request) -> Response:
+        return await relay_api(request, RESPONSES)
+
+    async def relay_api(request: Request, api: str) -> Response:
         rid = _rid()
         key = p = None
         try:
             key = gw.authenticate(request)
-            p = await gw.prepare(request, key)
+            p = await gw.prepare(request, key, api)
             wait = await gw.admit(p)
         except ApiError as e:
-            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/chat/completions")
+            gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
             return e.response(rid)
         except ClientDisconnect:
             return Response(status_code=499)
@@ -464,6 +493,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
     return Starlette(
         routes=[
             Route("/v1/chat/completions", chat, methods=["POST"]),
+            Route("/v1/responses", responses, methods=["POST"]),
             Route("/v1/models", models, methods=["GET"]),
             Route("/v1/jobs", submit_job, methods=["POST"]),
             Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
