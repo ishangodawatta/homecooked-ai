@@ -310,6 +310,11 @@ is needed for a published port to reach it, and the port is published on the
 Mac's `127.0.0.1` only. For the Cloudflare front door, route the tunnel's
 hostname to `http://gateway:8642` (your `GATEWAY_PORT`) instead of `127.0.0.1`.
 
+Keep the checkout inside your home folder. Bind mounts (`state/`, `config/`,
+the lock file) only work for folders the Docker VM shares with the Mac, and
+Colima shares only the home folder by default. Elsewhere the container sees
+empty folders.
+
 Limits on macOS:
 
 - **The lock file only excludes other containers.** Docker's virtual machine
@@ -672,6 +677,7 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 | `docker compose up` says port 8642 is in use | Change `GATEWAY_PORT` in `.env` and rerun `./setup --no-start`. |
 | 502 `backend_unavailable` on macOS | `BACKEND_URL` must use `host.docker.internal`, not `127.0.0.1`, for a server on the Mac. Rerun `./setup --force`, or edit `.env`. |
 | macOS: the gateway runs but `127.0.0.1:8642` does not answer | `.env` lacks `COMPOSE_FILE=compose.yaml:compose.macos.yaml`, so host networking is used inside Docker's VM. Add it and run `docker compose up -d`. |
+| macOS: the gateway restarts and cannot find its files | The checkout is outside the folders Docker's VM shares (Colima: the home folder only). Move it into your home folder. |
 | Neither Linux nor macOS | Not supported. |
 
 ## How it compares
