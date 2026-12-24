@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 
 import httpx
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -490,7 +492,18 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 task.cancel()
             await gw.client.aclose()
 
+    # Browsers may call the API from these web pages only. No cookies are
+    # involved (the key is a bearer token), so credentials stay off.
+    middleware = []
+    if gw.settings.cors_origins:
+        middleware.append(Middleware(
+            CORSMiddleware, allow_origins=list(gw.settings.cors_origins),
+            allow_methods=["GET", "POST"], allow_headers=["authorization", "content-type"],
+            expose_headers=["X-Request-Id", "X-Queue-Wait-Ms", "Retry-After", "Location"],
+            allow_credentials=False, max_age=600))
+
     return Starlette(
+        middleware=middleware,
         routes=[
             Route("/v1/chat/completions", chat, methods=["POST"]),
             Route("/v1/responses", responses, methods=["POST"]),

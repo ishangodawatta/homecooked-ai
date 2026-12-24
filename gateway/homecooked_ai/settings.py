@@ -38,6 +38,21 @@ def _int(name: str, default: int) -> int:
     return int(value) if value else default
 
 
+def _origins(name: str) -> tuple[str, ...]:
+    """Comma-separated web origins, each exactly scheme://host[:port]."""
+    out = []
+    for item in os.environ.get(name, "").split(","):
+        origin = item.strip().rstrip("/")
+        if not origin:
+            continue
+        scheme, sep, rest = origin.partition("://")
+        if (scheme not in ("http", "https") or not sep or not rest
+                or any(c in rest for c in "/*?#@ ")):
+            raise ValueError(f"{name}: not an origin like https://app.example.com: {item.strip()!r}")
+        out.append(origin.lower())
+    return tuple(out)
+
+
 def _str(name: str, default: str) -> str:
     value = os.environ.get(name, "").strip()
     return value or default
@@ -62,6 +77,7 @@ class Settings:
     keys_file: str = "state/keys.json"
     config_file: str = "config/config.toml"
     health_interval: int = 30
+    cors_origins: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -82,4 +98,5 @@ class Settings:
             log_format=_str("LOG_FORMAT", "text").lower(),
             keys_file=_str("KEYS_FILE", "state/keys.json"),
             config_file=_str("CONFIG_FILE", "config/config.toml"),
+            cors_origins=_origins("CORS_ORIGINS"),
         )
