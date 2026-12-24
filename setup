@@ -174,6 +174,22 @@ list_models() {
     | sed 's/.*"\([^"]*\)"$/\1/' || true
 }
 
+# container_url URL: the backend URL as the gateway container sees it. On
+# macOS the gateway runs in a VM, so 127.0.0.1 and localhost on the Mac
+# become host.docker.internal. Other hosts are left as they are.
+container_url() {
+  if [ "$HOST_OS" = Darwin ]; then
+    printf '%s' "$1" | sed -E 's#^(https?://)(127\.0\.0\.1|localhost)([:/]|$)#\1host.docker.internal\3#'
+  else
+    printf '%s' "$1"
+  fi
+}
+
+# host_url URL: the backend URL as setup, on the host, can reach it.
+host_url() {
+  printf '%s' "$1" | sed -E 's#^(https?://)host\.docker\.internal([:/]|$)#\1127.0.0.1\2#'
+}
+
 normalise_backend() {
   local url=${1%/}
   case "$url" in
@@ -229,9 +245,15 @@ if [ "$DOCKER_OK" -eq 0 ] && [ "$NO_START" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   die "Docker is needed to start homecooked-ai (or rerun with --no-start)"
 fi
 [ "$DOCKER_OK" -eq 1 ] && say "Docker and Compose: ok"
-case "$(uname -s)" in
+# HOMECOOKED_OS overrides the detected system, for tests only.
+HOST_OS=${HOMECOOKED_OS:-$(uname -s)}
+case "$HOST_OS" in
   Linux) ;;
-  *) warn "host networking is tested on Linux only; see README.md, Troubleshooting" ;;
+  Darwin)
+    say "macOS: containers use bridge networking (compose.macos.yaml);"
+    say "       the backend runs natively and is reached at host.docker.internal."
+    ;;
+  *) warn "only Linux and macOS are supported; see README.md, Troubleshooting" ;;
 esac
 
 KEEP_ENV=0
@@ -280,7 +302,10 @@ else
   fi
 fi
 
-MODELS=$(list_models "$BACKEND_URL")
+if [ "$KEEP_ENV" -eq 0 ]; then
+  BACKEND_URL=$(container_url "$BACKEND_URL")
+fi
+MODELS=$(list_models "$(host_url "$BACKEND_URL")")
 if [ -n "$MODELS" ]; then
   say "Backend $BACKEND_URL lists these models:"
   printf '%s\n' "$MODELS" | sed 's/^/  /'
@@ -367,6 +392,8 @@ fi
 
 step "Writing .env"
 
+MACOS_COMPOSE_FILE=compose.yaml:compose.macos.yaml
+
 if [ "$KEEP_ENV" -eq 1 ]; then
   say "Kept the existing .env."
 elif [ "$DRY_RUN" -eq 1 ]; then
@@ -375,6 +402,7 @@ elif [ "$DRY_RUN" -eq 1 ]; then
   say "  COMPOSE_PROFILES=$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
   say "  BACKEND_URL=$BACKEND_URL"
   say "  TS_FUNNEL=$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
+  [ "$HOST_OS" = Darwin ] && say "  COMPOSE_FILE=$MACOS_COMPOSE_FILE"
   [ -n "$LOCK_FILE_FLAG" ] && say "  LOCK_FILE=$LOCK_FILE_FLAG"
   [ -n "$CF_HOSTNAME" ] && say "  CF_HOSTNAME=$CF_HOSTNAME"
 else
@@ -389,6 +417,7 @@ else
   set_env "$ENV_FILE.new" COMPOSE_PROFILES "$([ "$FRONT_DOOR" = none ] || printf '%s' "$FRONT_DOOR")"
   set_env "$ENV_FILE.new" BACKEND_URL "$BACKEND_URL"
   set_env "$ENV_FILE.new" TS_FUNNEL "$([ "$FUNNEL" -eq 1 ] && printf true || printf false)"
+  [ "$HOST_OS" = Darwin ] && set_env "$ENV_FILE.new" COMPOSE_FILE "$MACOS_COMPOSE_FILE"
   [ -n "$LOCK_FILE_FLAG" ] && set_env "$ENV_FILE.new" LOCK_FILE "$LOCK_FILE_FLAG"
   [ -n "$CF_HOSTNAME" ] && set_env "$ENV_FILE.new" CF_HOSTNAME "$CF_HOSTNAME"
   mv "$ENV_FILE.new" "$ENV_FILE"
@@ -408,6 +437,20 @@ TS_HOSTNAME=$(envval TS_HOSTNAME homecooked-ai)
 LOCK_FILE=$(get_env "$ENV_FILE" LOCK_FILE)
 [ "$DRY_RUN" -eq 1 ] && [ "$KEEP_ENV" -eq 0 ] && LOCK_FILE=$LOCK_FILE_FLAG
 
+# Where the front-door containers find the gateway: loopback with host
+# networking on Linux, the gateway service name on the macOS bridge network.
+GATEWAY_FROM_FRONT_DOOR=127.0.0.1
+if [ "$HOST_OS" = Darwin ]; then
+  GATEWAY_FROM_FRONT_DOOR=gateway
+  if [ "$KEEP_ENV" -eq 1 ] && [ "$(get_env "$ENV_FILE" COMPOSE_FILE)" != "$MACOS_COMPOSE_FILE" ]; then
+    warn ".env has no COMPOSE_FILE=$MACOS_COMPOSE_FILE; add it, or rerun with --force"
+  fi
+  if [ -n "$LOCK_FILE" ]; then
+    warn "on macOS the lock file is shared only with other containers: Docker's VM"
+    warn "does not pass file locks to programs running on the Mac itself."
+  fi
+fi
+
 if [ "$FUNNEL" -eq 1 ]; then
   case "$TS_HTTPS_PORT" in
     443|8443|10000) ;;
@@ -419,7 +462,7 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   dry "create state/ (mode 700) and state/lock.unused"
-  [ "$FRONT_DOOR" = tailscale ] && dry "write state/tailscale/serve.json (proxy to 127.0.0.1:$GATEWAY_PORT)"
+  [ "$FRONT_DOOR" = tailscale ] && dry "write state/tailscale/serve.json (proxy to $GATEWAY_FROM_FRONT_DOOR:$GATEWAY_PORT)"
   [ -n "$LOCK_FILE" ] && [ ! -e "$LOCK_FILE" ] && dry "create the lock file $LOCK_FILE"
 else
   mkdir -p state
@@ -436,7 +479,7 @@ else
   "TCP": { "$TS_HTTPS_PORT": { "HTTPS": true } },
   "Web": {
     "\${TS_CERT_DOMAIN}:$TS_HTTPS_PORT": {
-      "Handlers": { "/": { "Proxy": "http://127.0.0.1:$GATEWAY_PORT" } }
+      "Handlers": { "/": { "Proxy": "http://$GATEWAY_FROM_FRONT_DOOR:$GATEWAY_PORT" } }
     }
   },
   "AllowFunnel": { "\${TS_CERT_DOMAIN}:$TS_HTTPS_PORT": $allow }
@@ -590,7 +633,7 @@ case "$FRONT_DOOR" in
     fi
     ;;
   cloudflare)
-    say "Front door:      Cloudflare Tunnel. Route the hostname to http://127.0.0.1:$GATEWAY_PORT"
+    say "Front door:      Cloudflare Tunnel. Route the hostname to http://$GATEWAY_FROM_FRONT_DOOR:$GATEWAY_PORT"
     say "                 and protect it with a Cloudflare Access application."
     ;;
   *) say "Front door:      none (this machine only)" ;;

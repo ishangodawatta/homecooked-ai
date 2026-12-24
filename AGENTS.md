@@ -48,8 +48,11 @@ built to match it. This file adds only what the README does not say.
   design change first.
 - **Keys are stored only as SHA-256 hashes.** A key is shown once, when made.
   Compare hashes in constant time. Secret files are written mode 600.
-- **The gateway listens on 127.0.0.1.** Outside access goes through a front
-  door. Do not change the default or add a published port.
+- **The gateway is reachable only on the host's 127.0.0.1.** Outside access
+  goes through a front door. Do not change the default or add a published
+  port. The one exception is `compose.macos.yaml`: on macOS the gateway
+  listens on `0.0.0.0` inside its container so that its port, published on
+  the Mac's `127.0.0.1` only, can reach it.
 - **`setup` stays idempotent and safe.** Rerunning keeps `.env`, keys and
   secrets unless `--force`; `--dry-run` changes nothing; secrets never appear
   in output or on a command line, except the new key printed once at the end.
@@ -63,7 +66,9 @@ built to match it. This file adds only what the README does not say.
 - Isolate each test: temporary directories for state, keys and lock files; no
   reliance on an existing `.env`, `state/` or ports in use on the machine.
 - Test `setup` only with `--dry-run` or `--no-start` in a temporary copy of the
-  repository, and keep it passing `shellcheck`.
+  repository, and keep it passing `shellcheck`. `bash tests/setup_test.sh`
+  does this for Linux and macOS; `HOMECOOKED_OS=Darwin` or `Linux` selects
+  the platform setup assumes (a test hook, not a user setting).
 - Cover the error table in the README: each status and `code` has a test.
 
 ## Repository rules

@@ -8,6 +8,7 @@
 # The front door comes from COMPOSE_PROFILES in .env (empty, tailscale or
 # cloudflare). All services use host networking so the gateway can reach
 # backends bound to 127.0.0.1 and the front door can reach the gateway there.
+# On macOS, compose.macos.yaml replaces host networking; see README.md, "macOS".
 
 name: homecooked-ai
 

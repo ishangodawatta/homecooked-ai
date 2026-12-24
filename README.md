@@ -16,6 +16,7 @@ your tailnet or the internet. Any OpenAI SDK works with it by changing
 - [Quick start](#quick-start)
 - [Using it](#using-it)
 - [Front doors](#front-doors)
+- [macOS](#macos)
 - [Managing keys](#managing-keys)
 - [Configuration reference](#configuration-reference)
 - [API reference](#api-reference)
@@ -42,8 +43,10 @@ models, and it has no web UI or billing. See
 
 ## Quick start
 
-You need Linux, Docker Engine with the Compose plugin, `curl`, and a model
-server already running on this machine (for example Ollama).
+You need Linux or macOS, Docker with the Compose plugin, `curl`, and a model
+server already running on this machine (for example Ollama). On macOS the
+model server runs natively and only the gateway and front door run in Docker;
+see [macOS](#macos).
 
 ```sh
 git clone <repository URL> homecooked-ai   # the public URL is not set yet
@@ -202,7 +205,9 @@ you expect, or the router will give up on jobs that are still queued.
 
 ## Front doors
 
-The gateway listens on `127.0.0.1` only. A front door is a second container
+The gateway is reachable on this machine's `127.0.0.1` only. (On macOS it
+listens on all addresses inside its container, and that port is published on
+the Mac's `127.0.0.1` only; see [macOS](#macos).) A front door is a second container
 in the same Compose project that brings traffic from outside to it. You choose
 one with `COMPOSE_PROFILES` in `.env` (setup does this for you).
 
@@ -281,6 +286,42 @@ A job that waits in the queue sends nothing until it starts, so for long waits
 or long non-streaming runs use [`POST /v1/jobs`](#post-v1jobs) and collect the
 result later.
 
+## macOS
+
+On macOS, Docker runs containers in a Linux virtual machine, and that machine
+has no access to the Apple GPU. So the model server (Ollama, LM Studio,
+`mlx_lm.server`) runs natively on the Mac, and only the gateway and the
+front door run in Docker. Any Docker runtime with the Compose plugin works:
+Docker Desktop, OrbStack or Colima.
+
+`./setup` detects macOS and:
+
+- writes `COMPOSE_FILE=compose.yaml:compose.macos.yaml` to `.env`, so
+  `docker compose up -d` uses the macOS override without extra flags;
+- writes `BACKEND_URL` as the gateway container sees it: `127.0.0.1` or
+  `localhost` on the Mac becomes `host.docker.internal`. The model server can
+  keep listening on `127.0.0.1`;
+- points the front-door containers at the gateway service (`http://gateway:PORT`)
+  instead of `127.0.0.1`.
+
+`compose.macos.yaml` replaces host networking with the Compose project's
+bridge network. The gateway listens on `0.0.0.0` inside its container, which
+is needed for a published port to reach it, and the port is published on the
+Mac's `127.0.0.1` only. For the Cloudflare front door, route the tunnel's
+hostname to `http://gateway:8642` (your `GATEWAY_PORT`) instead of `127.0.0.1`.
+
+Limits on macOS:
+
+- **The lock file only excludes other containers.** Docker's virtual machine
+  shares the file with the Mac, but not its locks: a program on the Mac that
+  holds `LOCK_FILE` does not pause the gateway, and the other way round.
+  Setup warns when `LOCK_FILE` is set on macOS.
+- **The Mac must be awake.** A sleeping Mac answers no requests, through any
+  front door. Keeping it awake is not handled by homecooked-ai yet.
+
+An `.env` written by an older setup has no `COMPOSE_FILE`. Setup warns about
+it; add the line, or rerun `./setup --force`.
+
 ## Managing keys
 
 Each caller gets its own key. Keys are stored in `state/keys.json` as SHA-256
@@ -327,9 +368,10 @@ tell them apart.
 | Variable | Default | Meaning |
 |---|---|---|
 | `COMPOSE_PROFILES` | empty | Front door: empty (none), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
-| `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). |
+| `COMPOSE_FILE` | empty | On macOS setup sets it to `compose.yaml:compose.macos.yaml`; see [macOS](#macos). Docker Compose reads it directly. Leave it empty on Linux. |
+| `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). On macOS `compose.macos.yaml` sets `0.0.0.0` inside the container. |
 | `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
-| `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`. Ignored when `config.toml` has `[[backends]]`. |
+| `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`, as the gateway container sees it. On macOS setup writes `host.docker.internal` for a server on the Mac. Ignored when `config.toml` has `[[backends]]`. |
 | `BACKEND_API_KEY` | empty | Key sent to the backend, if it needs one. |
 | `BACKEND_TIMEOUT_SECONDS` | `900` | Longest one backend call may run before 504. |
 | `MAX_CONCURRENCY` | `1` | Jobs run at once on each backend (unless `config.toml` sets `concurrency`). |
@@ -581,7 +623,7 @@ flock /var/lock/infer.lock ./run-benchmark.sh
 The lock is advisory: only programs that take it are kept out. The file must
 exist before the gateway starts (setup creates it), and the gateway's user
 must be able to open it. Compose mounts it into the container, so host and
-container share one lock.
+container share one lock. On macOS they do not; see [macOS](#macos).
 
 ### Limits
 
@@ -628,7 +670,9 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 | The Tailscale URL does not resolve | Check `docker compose logs tailscale`. MagicDNS and HTTPS certificates must be on; a new name can take a few minutes to resolve. |
 | Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`. |
 | `docker compose up` says port 8642 is in use | Change `GATEWAY_PORT` in `.env` and rerun `./setup --no-start`. |
-| Not on Linux | `network_mode: host` is a Linux feature; Docker Desktop's support differs by version. Running on Linux is the tested path. |
+| 502 `backend_unavailable` on macOS | `BACKEND_URL` must use `host.docker.internal`, not `127.0.0.1`, for a server on the Mac. Rerun `./setup --force`, or edit `.env`. |
+| macOS: the gateway runs but `127.0.0.1:8642` does not answer | `.env` lacks `COMPOSE_FILE=compose.yaml:compose.macos.yaml`, so host networking is used inside Docker's VM. Add it and run `docker compose up -d`. |
+| Neither Linux nor macOS | Not supported. |
 
 ## How it compares
 

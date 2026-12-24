@@ -1,0 +1,31 @@
+# macOS override for compose.yaml.
+#
+# Docker on macOS runs containers in a Linux VM, so network_mode: host would
+# give the VM's network, not the Mac's. This file switches every service to
+# the project's bridge network instead:
+#
+# - The gateway listens on all addresses inside its container and is
+#   published on the Mac's 127.0.0.1 only, so it is still reachable from
+#   this machine alone unless a front door is added.
+# - The gateway reaches a backend on the Mac at host.docker.internal.
+# - The front-door containers reach the gateway as http://gateway:PORT.
+#
+# setup selects this file on macOS by writing
+# COMPOSE_FILE=compose.yaml:compose.macos.yaml to .env, so
+# "docker compose up -d" works unchanged. See README.md, "macOS".
+
+services:
+  gateway:
+    network_mode: !reset null
+    environment:
+      GATEWAY_HOST: 0.0.0.0
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8642}:${GATEWAY_PORT:-8642}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  tailscale:
+    network_mode: !reset null
+
+  cloudflared:
+    network_mode: !reset null
