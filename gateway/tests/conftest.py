@@ -1,0 +1,123 @@
+import asyncio
+import json
+import os
+
+import httpx
+import pytest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+from homecooked_ai.app import Gateway, build_app
+from homecooked_ai.config import Config
+from homecooked_ai.keys import KeyStore
+from homecooked_ai.logs import Log
+from homecooked_ai.settings import Settings
+
+
+class FakeBackend:
+    """An OpenAI-compatible stub. Records what it received; can be slowed down."""
+
+    def __init__(self, models=("m1", "m2")):
+        self.models = list(models)
+        self.received: list[dict] = []
+        self.delay = 0.0
+        self.running = 0
+        self.max_running = 0
+        self.fail_status: int | None = None
+
+    def app(self) -> Starlette:
+        async def models(request: Request):
+            return JSONResponse({"object": "list",
+                                 "data": [{"id": m, "object": "model"} for m in self.models]})
+
+        async def chat(request: Request):
+            body = await request.json()
+            self.received.append(body)
+            self.running += 1
+            self.max_running = max(self.max_running, self.running)
+            try:
+                await asyncio.sleep(body.get("delay", self.delay))
+            finally:
+                self.running -= 1
+            if self.fail_status:
+                return JSONResponse({"error": {"message": "bad", "type": "invalid_request_error",
+                                               "param": None, "code": "bad"}},
+                                    status_code=self.fail_status)
+            if body.get("stream"):
+                async def events():
+                    for word in ["a", "b"]:
+                        yield f"data: {json.dumps({'choices': [{'delta': {'content': word}}]})}\n\n"
+                    yield "data: [DONE]\n\n"
+                return StreamingResponse(events(), media_type="text/event-stream")
+            return JSONResponse({"id": "chatcmpl-1", "object": "chat.completion",
+                                 "model": body["model"],
+                                 "choices": [{"index": 0, "message": {"role": "assistant",
+                                                                      "content": "ok"},
+                                              "finish_reason": "stop"}],
+                                 "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+                                 "echo": body})
+
+        return Starlette(routes=[Route("/v1/models", models),
+                                 Route("/v1/chat/completions", chat, methods=["POST"])])
+
+
+class Harness:
+    def __init__(self, tmp_path, config: dict | None = None, **overrides):
+        self.backend = FakeBackend()
+        self.keys_path = str(tmp_path / "keys.json")
+        self.log_lines: list[str] = []
+        settings = Settings(keys_file=self.keys_path, config_file="",
+                            backend_url="http://backend/v1", **overrides)
+        cfg = (Config.from_dict(config, settings) if config is not None
+               else Config.load(settings))
+        backend_client = httpx.AsyncClient(transport=httpx.ASGITransport(self.backend.app()))
+        self.store = KeyStore(self.keys_path)
+
+        class Sink:
+            def __init__(s):
+                s.lines = self.log_lines
+
+            def write(s, text):
+                if text.strip():
+                    s.lines.append(text.strip())
+
+            def flush(s):
+                pass
+
+        self.gw = Gateway(settings, cfg, self.store, Log("info", "text", Sink()), backend_client)
+        self.app = build_app(self.gw, poll=False)
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(self.app),
+                                        base_url="http://gw")
+
+    def key(self, name="t", **kw) -> str:
+        return self.store.add(name, **kw)
+
+    async def start(self):
+        await self.gw.poll_backends()
+        return self
+
+    def auth(self, key):
+        return {"authorization": f"Bearer {key}"}
+
+
+@pytest.fixture
+async def h(tmp_path):
+    harness = await Harness(tmp_path).start()
+    yield harness
+    await harness.client.aclose()
+
+
+@pytest.fixture
+def make(tmp_path):
+    made = []
+
+    async def factory(config=None, **overrides):
+        sub = tmp_path / f"h{len(made)}"
+        sub.mkdir()
+        harness = await Harness(sub, config, **overrides).start()
+        made.append(harness)
+        return harness
+
+    yield factory

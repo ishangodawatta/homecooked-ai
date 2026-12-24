@@ -1,6 +1,5 @@
 # homecooked-ai design (draft)
 
-Working name: `homecooked-ai`. The name is not final.
 
 ## Purpose
 

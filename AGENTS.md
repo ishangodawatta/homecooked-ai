@@ -69,6 +69,8 @@ built to match it. This file adds only what the README does not say.
   repository, and keep it passing `shellcheck`. `bash tests/setup_test.sh`
   does this for Linux and macOS; `HOMECOOKED_OS=Darwin` or `Linux` selects
   the platform setup assumes (a test hook, not a user setting).
+- Gateway tests: `cd gateway && uv venv && uv pip install -e . pytest pytest-asyncio
+  && .venv/bin/pytest -q` (in-process fake backend, no network).
 - Cover the error table in the README: each status and `code` has a test.
 
 ## Repository rules

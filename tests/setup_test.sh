@@ -82,6 +82,7 @@ check() {
 }
 
 env_is() { [ "$(sed -n "s/^$2=//p" "$1/.env" | tail -n 1)" = "$3" ]; }
+not_set() { ! grep -q "^$2=" "$1/.env"; }
 contains() { printf '%s' "$1" | grep -qF -- "$2"; }
 
 # --- Cases ------------------------------------------------------------------
@@ -123,10 +124,12 @@ check "macOS remote backend: URL kept" env_is "$d" BACKEND_URL http://192.0.2.10
 
 # 6. Linux, --no-start: unchanged behaviour.
 d=$(fresh_copy linux-no-start)
+LINUX_DIR=$d
 OUT=$(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start \
   --backend "$STUB_URL" --front-door tailscale --ts-authkey-file "$TS_KEY_FILE" 2>&1)
 check "Linux: setup exits 0" [ $? -eq 0 ]
-check "Linux: COMPOSE_FILE in .env is empty" env_is "$d" COMPOSE_FILE ""
+# An empty COMPOSE_FILE= makes Docker Compose fail, so it must not be set at all.
+check "Linux: .env does not set COMPOSE_FILE" not_set "$d" COMPOSE_FILE
 check "Linux: BACKEND_URL unchanged" env_is "$d" BACKEND_URL "$STUB_URL"
 check "Linux: serve.json proxies to 127.0.0.1" grep -q '"Proxy": "http://127.0.0.1:8642"' "$d/state/tailscale/serve.json"
 
@@ -147,6 +150,12 @@ p = json.load(sys.stdin)[\"services\"][\"gateway\"][\"ports\"]
 sys.exit(0 if p and all(x[\"host_ip\"] == \"127.0.0.1\" for x in p) else 1)"' _ "$cfg"
   check "compose: gateway listens on all addresses inside its container" sh -c 'printf "%s" "$1" | grep -q "\"GATEWAY_HOST\": \"0.0.0.0\""' _ "$cfg"
   check "compose: host.docker.internal is mapped" sh -c 'printf "%s" "$1" | grep -q "host.docker.internal=host-gateway"' _ "$cfg"
+  # The .env that setup wrote on Linux must be one Compose accepts as it is.
+  mkdir -p "$LINUX_DIR/secrets" "$LINUX_DIR/state"
+  [ -e "$LINUX_DIR/secrets/cf-tunnel-token" ] || : > "$LINUX_DIR/secrets/cf-tunnel-token"
+  [ -e "$LINUX_DIR/state/lock.unused" ] || : > "$LINUX_DIR/state/lock.unused"
+  OUT=$(cd "$LINUX_DIR" && env -u COMPOSE_FILE -u COMPOSE_PROFILES docker compose config -q 2>&1)
+  check "compose: Linux .env from setup is accepted" [ $? -eq 0 ]
 else
   printf 'skip compose: docker compose is not available\n'
 fi

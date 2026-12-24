@@ -1,0 +1,483 @@
+"""The gateway: keys, queue, lock and pass-through to an OpenAI-compatible backend."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import secrets
+import time
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
+
+import httpx
+from starlette.applications import Starlette
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+from starlette.routing import Route
+
+from .config import Config, Resolved
+from .keys import Key, KeyStore
+from .logs import Log
+from .scheduler import HostLock, QueueFull, QueueTimeout, Scheduler
+from .settings import Settings
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, type_: str, code: str, message: str,
+                 param: str | None = None, retry_after: int | None = None):
+        super().__init__(message)
+        self.status, self.type, self.code, self.param = status, type_, code, param
+        self.message, self.retry_after = message, retry_after
+
+    def body(self) -> dict:
+        return {"error": {"message": self.message, "type": self.type,
+                          "param": self.param, "code": self.code}}
+
+    def response(self, request_id: str) -> JSONResponse:
+        headers = {"X-Request-Id": request_id}
+        if self.retry_after is not None:
+            headers["Retry-After"] = str(self.retry_after)
+        return JSONResponse(self.body(), status_code=self.status, headers=headers)
+
+
+def _bad(message: str, param: str | None = None) -> ApiError:
+    return ApiError(400, "invalid_request_error", "invalid_request", message, param)
+
+
+@dataclass
+class Job:
+    id: str
+    key: str
+    model: str
+    created: int
+    status: str = "queued"
+    started: int | None = None
+    finished: int | None = None
+    result: dict | None = None
+    error: dict | None = None
+    task: asyncio.Task | None = None
+
+    def view(self) -> dict:
+        return {"id": self.id, "object": "job", "status": self.status,
+                "created": self.created, "started": self.started,
+                "finished": self.finished, "model": self.model,
+                "result": self.result, "error": self.error}
+
+
+@dataclass
+class Prepared:
+    key: Key
+    model: str
+    resolved: Resolved
+    body: dict
+    bytes_in: int
+    stream: bool
+
+
+@dataclass
+class Gateway:
+    settings: Settings
+    config: Config
+    keys: KeyStore
+    log: Log
+    client: httpx.AsyncClient
+    scheduler: Scheduler = field(init=False)
+    lock: HostLock = field(init=False)
+    hits: dict[str, deque] = field(default_factory=lambda: defaultdict(deque))
+    jobs: dict[str, Job] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.scheduler = Scheduler(self.settings.max_queue)
+        for b in self.config.backends.values():
+            self.scheduler.add_backend(b.name, b.concurrency)
+        self.lock = HostLock(self.settings.lock_file)
+
+    # --- Checks --------------------------------------------------------------
+
+    def authenticate(self, request: Request) -> Key:
+        header = request.headers.get("authorization", "")
+        scheme, _, token = header.partition(" ")
+        key = self.keys.lookup(token.strip()) if scheme.lower() == "bearer" and token else None
+        if key is None:
+            raise ApiError(401, "invalid_request_error", "invalid_api_key",
+                           "Missing or invalid API key.")
+        return key
+
+    def rate_limit(self, key: Key) -> None:
+        rpm = self.settings.default_rpm if key.rpm is None else key.rpm
+        if rpm <= 0:
+            return
+        now = time.monotonic()
+        window = self.hits[key.name]
+        while window and now - window[0] >= 60:
+            window.popleft()
+        if len(window) >= rpm:
+            wait = int(60 - (now - window[0])) + 1
+            raise ApiError(429, "rate_limit_error", "rate_limit_exceeded",
+                           "Rate limit for this key reached.", retry_after=wait)
+        window.append(now)
+
+    async def read_body(self, request: Request) -> bytes:
+        limit = self.settings.max_body_mb * 1024 * 1024
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > limit:
+            raise ApiError(413, "invalid_request_error", "request_too_large",
+                           f"Request body is larger than {self.settings.max_body_mb} MiB.")
+        chunks, size = [], 0
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > limit:
+                raise ApiError(413, "invalid_request_error", "request_too_large",
+                               f"Request body is larger than {self.settings.max_body_mb} MiB.")
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    async def prepare(self, request: Request, key: Key) -> Prepared:
+        raw = await self.read_body(request)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise _bad("Request body is not valid JSON.") from None
+        if not isinstance(body, dict):
+            raise _bad("Request body must be a JSON object.")
+        model = body.get("model")
+        if not isinstance(model, str) or not model:
+            raise _bad("'model' is required.", "model")
+        resolved = self.config.resolve(model)
+        if resolved is None and len(self.config.configured) < len(self.config.backends):
+            await self.poll_backends()  # a backend may have started or gained a model
+            resolved = self.config.resolve(model)
+        if resolved is None:
+            raise ApiError(404, "invalid_request_error", "model_not_found",
+                           f"Model '{model}' is not offered here.", "model")
+        if not key.allows(model):
+            raise ApiError(403, "permission_error", "model_not_allowed",
+                           f"Model '{model}' is not allowed for this key.", "model")
+        self.rate_limit(key)
+        body["model"] = resolved.backend_model
+        recipe = resolved.recipe
+        if recipe:
+            if recipe.system_prompt:
+                body["messages"] = [{"role": "system", "content": recipe.system_prompt},
+                                    *(body.get("messages") or [])]
+            if recipe.schema is not None:
+                body["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": recipe.name, "schema": recipe.schema, "strict": True}}
+        return Prepared(key, model, resolved, body, len(raw), bool(body.get("stream")))
+
+    # --- Running a job -------------------------------------------------------
+
+    async def admit(self, p: Prepared) -> float:
+        """Wait for a slot and the host lock. Returns the time waited, in seconds."""
+        start = time.monotonic()
+        deadline = start + self.settings.max_wait
+        backend = p.resolved.backend.name
+        try:
+            await self.scheduler.acquire(backend, p.key.priority, self.settings.max_wait)
+        except QueueFull:
+            raise ApiError(503, "server_error", "queue_full", "The queue is full.",
+                           retry_after=self.scheduler.retry_after()) from None
+        except QueueTimeout:
+            raise ApiError(503, "server_error", "queue_timeout",
+                           "The request waited too long for its turn.",
+                           retry_after=self.scheduler.retry_after()) from None
+        try:
+            await self.lock.acquire(deadline)
+        except BaseException as exc:
+            self.scheduler.release(backend)
+            if isinstance(exc, QueueTimeout):
+                raise ApiError(503, "server_error", "queue_timeout",
+                               "The machine is reserved by another program.",
+                               retry_after=self.scheduler.retry_after()) from None
+            raise
+        return time.monotonic() - start
+
+    async def finish(self, p: Prepared, ran: float | None) -> None:
+        await self.lock.release()
+        self.scheduler.release(p.resolved.backend.name, ran)
+
+    def backend_request(self, p: Prepared) -> httpx.Request:
+        backend = p.resolved.backend
+        headers = {"content-type": "application/json"}
+        if backend.api_key:
+            headers["authorization"] = f"Bearer {backend.api_key}"
+        return self.client.build_request(
+            "POST", f"{backend.url}/chat/completions", headers=headers,
+            content=json.dumps(p.body).encode(),
+            timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
+
+    async def send(self, p: Prepared) -> httpx.Response:
+        try:
+            return await self.client.send(self.backend_request(p), stream=True)
+        except httpx.TimeoutException:
+            raise ApiError(504, "server_error", "backend_timeout",
+                           "The backend took too long to answer.") from None
+        except httpx.HTTPError:
+            raise ApiError(502, "server_error", "backend_unavailable",
+                           "The backend could not be reached.",
+                           retry_after=self.scheduler.retry_after()) from None
+
+    async def run_buffered(self, p: Prepared) -> tuple[int, bytes, str]:
+        """Run a non-streaming request after admit(). Returns status, body, type."""
+        upstream = await self.send(p)
+        try:
+            content = await upstream.aread()
+        except httpx.TimeoutException:
+            raise ApiError(504, "server_error", "backend_timeout",
+                           "The backend took too long to answer.") from None
+        except httpx.HTTPError:
+            raise ApiError(502, "server_error", "backend_unavailable",
+                           "The backend sent a malformed response.",
+                           retry_after=self.scheduler.retry_after()) from None
+        finally:
+            await upstream.aclose()
+        return (upstream.status_code, content,
+                upstream.headers.get("content-type", "application/json"))
+
+    def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
+                    wait: float | None, ran: float | None, bytes_out: int,
+                    content: bytes | None = None, path: str = "") -> None:
+        tokens_in = tokens_out = None
+        if content:
+            with contextlib.suppress(ValueError, AttributeError, TypeError):
+                usage = json.loads(content).get("usage") or {}
+                tokens_in = usage.get("prompt_tokens")
+                tokens_out = usage.get("completion_tokens")
+        self.log.emit(
+            "info", "request", id=rid, path=path or None,
+            key=key.name if key else None,
+            model=p.model if p else None,
+            backend=p.resolved.backend.name if p else None,
+            status=status, stream=str(p.stream).lower() if p else None,
+            queue_ms=int(wait * 1000) if wait is not None else None,
+            run_ms=int(ran * 1000) if ran is not None else None,
+            bytes_in=p.bytes_in if p else None, bytes_out=bytes_out,
+            tokens_in=tokens_in, tokens_out=tokens_out)
+
+    # --- Health poll ---------------------------------------------------------
+
+    async def poll_backends(self) -> None:
+        for backend in self.config.backends.values():
+            headers = {"authorization": f"Bearer {backend.api_key}"} if backend.api_key else {}
+            try:
+                r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
+                r.raise_for_status()
+                backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
+                backend.up = True
+            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+                backend.up = False
+
+    async def poll_forever(self) -> None:
+        while True:
+            await self.poll_backends()
+            await asyncio.sleep(self.settings.health_interval)
+
+
+def _rid() -> str:
+    return "req_" + secrets.token_urlsafe(9)
+
+
+def build_app(gw: Gateway, poll: bool = True) -> Starlette:
+
+    async def chat(request: Request) -> Response:
+        rid = _rid()
+        key = p = None
+        try:
+            key = gw.authenticate(request)
+            p = await gw.prepare(request, key)
+            wait = await gw.admit(p)
+        except ApiError as e:
+            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/chat/completions")
+            return e.response(rid)
+        except ClientDisconnect:
+            return Response(status_code=499)
+        headers = {"X-Request-Id": rid, "X-Queue-Wait-Ms": str(int(wait * 1000))}
+        started = time.monotonic()
+        if not p.stream:
+            try:
+                status, content, ctype = await gw.run_buffered(p)
+            except ApiError as e:
+                await gw.finish(p, None)
+                gw.log_request(rid, p, key, e.status, wait, time.monotonic() - started, 0)
+                resp = e.response(rid)
+                resp.headers["X-Queue-Wait-Ms"] = headers["X-Queue-Wait-Ms"]
+                return resp
+            except BaseException:
+                await gw.finish(p, None)
+                raise
+            ran = time.monotonic() - started
+            await gw.finish(p, ran)
+            gw.log_request(rid, p, key, status, wait, ran, len(content), content)
+            return Response(content, status_code=status, media_type=ctype, headers=headers)
+
+        try:
+            upstream = await gw.send(p)
+        except ApiError as e:
+            await gw.finish(p, None)
+            gw.log_request(rid, p, key, e.status, wait, None, 0)
+            return e.response(rid)
+        except BaseException:
+            await gw.finish(p, None)
+            raise
+
+        async def relay():
+            sent = 0
+            try:
+                async for chunk in upstream.aiter_raw():
+                    sent += len(chunk)
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                ran = time.monotonic() - started
+                await gw.finish(p, ran)
+                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent)
+
+        return StreamingResponse(relay(), status_code=upstream.status_code,
+                                 media_type=upstream.headers.get("content-type",
+                                                                 "text/event-stream"),
+                                 headers=headers)
+
+    async def models(request: Request) -> Response:
+        rid = _rid()
+        try:
+            key = gw.authenticate(request)
+        except ApiError as e:
+            return e.response(rid)
+        created = int(time.time())
+        seen, data = set(), []
+        for name, backend in gw.config.offered():
+            if name in seen or not key.allows(name):
+                continue
+            seen.add(name)
+            data.append({"id": name, "object": "model", "created": created, "owned_by": backend})
+        return JSONResponse({"object": "list", "data": data}, headers={"X-Request-Id": rid})
+
+    async def health(request: Request) -> Response:
+        return JSONResponse({"status": "ok"}, headers={"X-Request-Id": _rid()})
+
+    async def status(request: Request) -> Response:
+        rid = _rid()
+        try:
+            gw.authenticate(request)
+        except ApiError as e:
+            return e.response(rid)
+        backends = [{"name": b.name, "up": b.up,
+                     "running": gw.scheduler.slots[b.name].running,
+                     "concurrency": gw.scheduler.slots[b.name].concurrency}
+                    for b in gw.config.backends.values()]
+        return JSONResponse({
+            "busy": any(b["running"] for b in backends),
+            "queue": {"length": gw.scheduler.waiting, "max": gw.settings.max_queue},
+            "backends": backends,
+            "lock": {"enabled": gw.lock.enabled, "held_elsewhere": gw.lock.held_elsewhere()},
+        }, headers={"X-Request-Id": rid})
+
+    def expire_jobs() -> None:
+        now = time.time()
+        for jid in [j.id for j in gw.jobs.values()
+                    if j.finished and now - j.finished > gw.settings.job_ttl]:
+            gw.jobs.pop(jid, None)
+
+    async def run_job(job: Job, p: Prepared) -> None:
+        try:
+            await gw.admit(p)
+        except ApiError as e:
+            job.status, job.finished = "failed", int(time.time())
+            job.error = {**e.body()["error"], "status": e.status}
+            return
+        job.status, job.started = "running", int(time.time())
+        started = time.monotonic()
+        ran = None
+        try:
+            status, content, _ = await gw.run_buffered(p)
+            ran = time.monotonic() - started
+            parsed = None
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(content)
+            if 200 <= status < 300 and isinstance(parsed, dict):
+                job.status, job.result = "succeeded", parsed
+            else:
+                err = (parsed or {}).get("error") if isinstance(parsed, dict) else None
+                job.status = "failed"
+                job.error = {**(err if isinstance(err, dict) else {
+                    "message": "The backend returned an error.", "type": "server_error",
+                    "param": None, "code": "backend_error"}), "status": status}
+        except ApiError as e:
+            job.status, job.error = "failed", {**e.body()["error"], "status": e.status}
+        finally:
+            job.finished = int(time.time())
+            await gw.finish(p, ran)
+
+    async def submit_job(request: Request) -> Response:
+        rid = _rid()
+        expire_jobs()
+        try:
+            key = gw.authenticate(request)
+            p = await gw.prepare(request, key)
+            if p.stream:
+                raise _bad("'stream' must be false for /v1/jobs.", "stream")
+            if gw.scheduler.waiting >= gw.settings.max_queue:
+                raise ApiError(503, "server_error", "queue_full", "The queue is full.",
+                               retry_after=gw.scheduler.retry_after())
+        except ApiError as e:
+            return e.response(rid)
+        job = Job("job_" + secrets.token_urlsafe(12), key.name, p.model, int(time.time()))
+        gw.jobs[job.id] = job
+        job.task = asyncio.create_task(run_job(job, p))
+        gw.log.emit("info", "job", id=rid, job=job.id, key=key.name, model=p.model,
+                    backend=p.resolved.backend.name, bytes_in=p.bytes_in)
+        view = job.view()
+        return JSONResponse({k: view[k] for k in ("id", "object", "status", "created", "model")},
+                            status_code=202,
+                            headers={"X-Request-Id": rid, "Location": f"/v1/jobs/{job.id}"})
+
+    async def get_job(request: Request) -> Response:
+        rid = _rid()
+        expire_jobs()
+        try:
+            key = gw.authenticate(request)
+        except ApiError as e:
+            return e.response(rid)
+        job = gw.jobs.get(request.path_params["job_id"])
+        if job is None or job.key != key.name:
+            return ApiError(404, "invalid_request_error", "job_not_found",
+                            "No such job.").response(rid)
+        return JSONResponse(job.view(), headers={"X-Request-Id": rid})
+
+    async def not_found(request: Request, exc) -> Response:
+        return ApiError(404, "invalid_request_error", "not_found",
+                        "Unknown path.").response(_rid())
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(gw.poll_forever()) if poll else None
+        gw.log.emit("info", "start", host=gw.settings.host, port=gw.settings.port,
+                    backends=",".join(gw.config.backends), lock=gw.lock.enabled)
+        try:
+            yield
+        finally:
+            if task:
+                task.cancel()
+            await gw.client.aclose()
+
+    return Starlette(
+        routes=[
+            Route("/v1/chat/completions", chat, methods=["POST"]),
+            Route("/v1/models", models, methods=["GET"]),
+            Route("/v1/jobs", submit_job, methods=["POST"]),
+            Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
+            Route("/status", status, methods=["GET"]),
+            Route("/health", health, methods=["GET"]),
+        ],
+        exception_handlers={404: not_found},
+        lifespan=lifespan,
+    )
+
+
+def create_app(settings: Settings | None = None) -> Starlette:
+    settings = settings or Settings.from_env()
+    gw = Gateway(settings, Config.load(settings), KeyStore(settings.keys_file),
+                 Log(settings.log_level, settings.log_format),
+                 httpx.AsyncClient(timeout=httpx.Timeout(settings.backend_timeout, connect=10)))
+    return build_app(gw)

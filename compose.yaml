@@ -1,9 +1,5 @@
 # homecooked-ai Docker Compose project.
 #
-# SKELETON: the gateway image is not built yet (gateway/ does not exist).
-# Service names, profiles, mounts and variables here are the contract that
-# README.md documents; the gateway code will be built to match.
-#
 # Start: docker compose up -d
 # The front door comes from COMPOSE_PROFILES in .env (empty, tailscale or
 # cloudflare). All services use host networking so the gateway can reach
@@ -14,7 +10,6 @@ name: homecooked-ai
 
 services:
   gateway:
-    # SKELETON: gateway/Dockerfile does not exist yet.
     build: ./gateway
     image: homecooked-ai-gateway:local
     network_mode: host

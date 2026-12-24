@@ -1,0 +1,58 @@
+"""Settings read from the environment (.env through Docker Compose)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+def _int(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    return int(value) if value else default
+
+
+def _str(name: str, default: str) -> str:
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+@dataclass(frozen=True)
+class Settings:
+    host: str = "127.0.0.1"
+    port: int = 8642
+    backend_url: str = "http://127.0.0.1:11434/v1"
+    backend_api_key: str = ""
+    backend_timeout: int = 900
+    max_concurrency: int = 1
+    max_queue: int = 32
+    max_wait: int = 300
+    max_body_mb: int = 20
+    default_rpm: int = 0
+    job_ttl: int = 3600
+    lock_file: str = ""
+    log_level: str = "info"
+    log_format: str = "text"
+    keys_file: str = "state/keys.json"
+    config_file: str = "config/config.toml"
+    health_interval: int = 30
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            host=_str("GATEWAY_HOST", "127.0.0.1"),
+            port=_int("GATEWAY_PORT", 8642),
+            backend_url=_str("BACKEND_URL", "http://127.0.0.1:11434/v1").rstrip("/"),
+            backend_api_key=os.environ.get("BACKEND_API_KEY", ""),
+            backend_timeout=_int("BACKEND_TIMEOUT_SECONDS", 900),
+            max_concurrency=_int("MAX_CONCURRENCY", 1),
+            max_queue=_int("MAX_QUEUE", 32),
+            max_wait=_int("MAX_WAIT_SECONDS", 300),
+            max_body_mb=_int("MAX_BODY_MB", 20),
+            default_rpm=_int("DEFAULT_RPM", 0),
+            job_ttl=_int("JOB_TTL_SECONDS", 3600),
+            lock_file=_str("LOCK_FILE", ""),
+            log_level=_str("LOG_LEVEL", "info").lower(),
+            log_format=_str("LOG_FORMAT", "text").lower(),
+            keys_file=_str("KEYS_FILE", "state/keys.json"),
+            config_file=_str("CONFIG_FILE", "config/config.toml"),
+        )

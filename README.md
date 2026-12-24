@@ -6,9 +6,8 @@ server) and gives each caller its own key, a fair queue and a safe way in from
 your tailnet or the internet. Any OpenAI SDK works with it by changing
 `base_url`.
 
-> **Status: pre-release.** This README is the contract the gateway is being
-> built to match. `./setup` and `compose.yaml` exist; the gateway image does
-> not yet, so `docker compose up` will fail until it does.
+> **Status: early release (0.1).** Tested end to end on Linux (NVIDIA, Ollama);
+> macOS (Apple silicon, Colima) testing is under way. Issues welcome.
 
 ## Contents
 
@@ -373,7 +372,7 @@ tell them apart.
 | Variable | Default | Meaning |
 |---|---|---|
 | `COMPOSE_PROFILES` | empty | Front door: empty (none), `tailscale` or `cloudflare`. Docker Compose reads it directly. |
-| `COMPOSE_FILE` | empty | On macOS setup sets it to `compose.yaml:compose.macos.yaml`; see [macOS](#macos). Docker Compose reads it directly. Leave it empty on Linux. |
+| `COMPOSE_FILE` | unset | On macOS setup sets it to `compose.yaml:compose.macos.yaml`; see [macOS](#macos). Docker Compose reads it directly. Leave it unset on Linux: an empty `COMPOSE_FILE=` makes Compose fail. |
 | `GATEWAY_HOST` | `127.0.0.1` | Address the gateway listens on. Keep the default; see [Front doors](#front-doors). On macOS `compose.macos.yaml` sets `0.0.0.0` inside the container. |
 | `GATEWAY_PORT` | `8642` | Port the gateway listens on. |
 | `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`, as the gateway container sees it. On macOS setup writes `host.docker.internal` for a server on the Mac. Ignored when `config.toml` has `[[backends]]`. |

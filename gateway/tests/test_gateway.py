@@ -1,0 +1,291 @@
+import asyncio
+import fcntl
+import json
+import os
+
+import pytest
+
+from homecooked_ai.keys import KeyStore, hash_key
+
+CHAT = "/v1/chat/completions"
+
+
+def msg(model="m1", **extra):
+    return {"model": model, "messages": [{"role": "user", "content": "SECRET-PROMPT"}], **extra}
+
+
+async def test_health_needs_no_key(h):
+    r = await h.client.get("/health")
+    assert r.status_code == 200 and r.json() == {"status": "ok"}
+    assert r.headers["x-request-id"].startswith("req_")
+
+
+async def test_missing_and_bad_keys_get_401(h):
+    r = await h.client.post(CHAT, json=msg())
+    assert r.status_code == 401 and r.json()["error"]["code"] == "invalid_api_key"
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth("hck_wrong"))
+    assert r.status_code == 401
+
+
+async def test_chat_passes_body_through_and_returns_backend_response(h):
+    key = h.key()
+    body = msg(response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": {}}},
+               unknown_field={"kept": True})
+    r = await h.client.post(CHAT, json=body, headers=h.auth(key))
+    assert r.status_code == 200
+    assert h.backend.received[-1] == body  # unchanged, unknown fields included
+    assert r.json()["choices"][0]["message"]["content"] == "ok"
+    assert "x-queue-wait-ms" in r.headers
+
+
+async def test_logs_never_hold_content_or_keys(h):
+    key = h.key()
+    await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    text = "\n".join(h.log_lines)
+    assert "request" in text and "key=t" in text and "tokens_in=3" in text
+    assert "SECRET-PROMPT" not in text and key not in text and '"ok"' not in text
+
+
+async def test_streaming_is_relayed(h):
+    key = h.key()
+    r = await h.client.post(CHAT, json=msg(stream=True), headers=h.auth(key))
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    assert "data: [DONE]" in r.text
+    assert h.gw.scheduler.slots["backend"].running == 0
+
+
+async def test_models_lists_backend_models_filtered_by_key(h):
+    key = h.key(models=["m2"])
+    r = await h.client.get("/v1/models", headers=h.auth(key))
+    assert [m["id"] for m in r.json()["data"]] == ["m2"]
+    assert r.json()["data"][0]["owned_by"] == "backend"
+
+
+async def test_model_not_allowed_403_and_unknown_404(h):
+    key = h.key(models=["m2"])
+    r = await h.client.post(CHAT, json=msg("m1"), headers=h.auth(key))
+    assert r.status_code == 403 and r.json()["error"]["code"] == "model_not_allowed"
+    r = await h.client.post(CHAT, json=msg("nope"), headers=h.auth(key))
+    assert r.status_code == 404 and r.json()["error"]["code"] == "model_not_found"
+
+
+async def test_bad_json_and_missing_model_400(h):
+    key = h.key()
+    r = await h.client.post(CHAT, content=b"{not json", headers=h.auth(key))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    r = await h.client.post(CHAT, json={"messages": []}, headers=h.auth(key))
+    assert r.status_code == 400 and r.json()["error"]["param"] == "model"
+
+
+async def test_body_limit_413(make):
+    h = await make(max_body_mb=1)
+    key = h.key()
+    big = msg(pad="x" * (1024 * 1024 + 10))
+    r = await h.client.post(CHAT, json=big, headers=h.auth(key))
+    assert r.status_code == 413 and r.json()["error"]["code"] == "request_too_large"
+
+
+async def test_rate_limit_429_with_retry_after(h):
+    key = h.key(rpm=2)
+    for _ in range(2):
+        assert (await h.client.post(CHAT, json=msg(), headers=h.auth(key))).status_code == 200
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 429 and int(r.headers["retry-after"]) >= 1
+
+
+async def test_one_job_at_a_time_then_queue(h):
+    key = h.key()
+    h.backend.delay = 0.2
+    rs = await asyncio.gather(*[h.client.post(CHAT, json=msg(), headers=h.auth(key))
+                                for _ in range(3)])
+    assert all(r.status_code == 200 for r in rs)
+    assert h.backend.max_running == 1
+    assert max(int(r.headers["x-queue-wait-ms"]) for r in rs) >= 300
+
+
+async def test_priority_goes_first(h):
+    low, high = h.key("low", priority=-1), h.key("high", priority=5)
+    order = []
+    h.backend.delay = 0.2
+
+    async def call(key, tag, delay):
+        await asyncio.sleep(delay)
+        r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+        order.append(tag)
+        return r
+
+    await asyncio.gather(call(low, "first", 0), call(low, "low", 0.05), call(high, "high", 0.1))
+    assert order == ["first", "high", "low"]
+
+
+async def test_queue_full_and_timeout_503(make):
+    h = await make(max_queue=1, max_wait=1)
+    key = h.key()
+    h.backend.delay = 1.5
+    rs = await asyncio.gather(*[h.client.post(CHAT, json=msg(), headers=h.auth(key))
+                                for _ in range(3)])
+    codes = sorted((r.status_code, r.json().get("error", {}).get("code")) for r in rs)
+    assert codes[0][0] == 200
+    assert {c for s, c in codes[1:]} == {"queue_full", "queue_timeout"}
+    assert all("retry-after" in r.headers for r in rs if r.status_code == 503)
+
+
+async def test_backend_errors_pass_through(h):
+    key = h.key()
+    h.backend.fail_status = 400
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "bad"
+
+
+async def test_backend_down_502(make, tmp_path):
+    h = await make(config={"backends": [{"name": "dead", "url": "http://127.0.0.1:9/v1"}],
+                           "models": [{"name": "m1", "backend": "dead"}]})
+    import httpx
+    h.gw.client = httpx.AsyncClient()  # a real client, so the connection is refused
+    key = h.key()
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 502 and r.json()["error"]["code"] == "backend_unavailable"
+
+
+async def test_config_maps_names_aliases_and_recipes(make):
+    h = await make(config={
+        "backends": [{"name": "ollama", "url": "http://backend/v1"}],
+        "models": [{"name": "vision", "backend": "ollama", "backend_model": "m1",
+                    "aliases": ["v"]}],
+        "recipes": [{"name": "colour", "model": "v", "system_prompt": "Say a colour.",
+                     "schema": '{"type": "object"}'}],
+    })
+    key = h.key()
+    r = await h.client.post(CHAT, json=msg("v"), headers=h.auth(key))
+    assert r.status_code == 200 and h.backend.received[-1]["model"] == "m1"
+    await h.client.post(CHAT, json=msg("colour"), headers=h.auth(key))
+    sent = h.backend.received[-1]
+    assert sent["messages"][0] == {"role": "system", "content": "Say a colour."}
+    assert sent["response_format"]["json_schema"]["schema"] == {"type": "object"}
+    ids = {m["id"] for m in (await h.client.get("/v1/models", headers=h.auth(key))).json()["data"]}
+    assert ids == {"vision", "v", "colour"}  # m2 is hidden: the backend has [[models]]
+
+
+async def test_status_shows_queue_and_backends(h):
+    key = h.key()
+    r = await h.client.get("/status", headers=h.auth(key))
+    body = r.json()
+    assert body["busy"] is False and body["queue"] == {"length": 0, "max": 32}
+    assert body["backends"][0]["up"] is True
+    assert body["lock"] == {"enabled": False, "held_elsewhere": False}
+
+
+async def test_lock_file_held_elsewhere_makes_jobs_wait(make, tmp_path):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock), max_wait=1)
+    key = h.key()
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        st = (await h.client.get("/status", headers=h.auth(key))).json()
+        assert st["lock"] == {"enabled": True, "held_elsewhere": True}
+        r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+        assert r.status_code == 503 and r.json()["error"]["code"] == "queue_timeout"
+        assert h.gw.scheduler.slots["backend"].running == 0
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 200
+
+
+async def test_lock_is_held_while_a_job_runs(make, tmp_path):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    key = h.key()
+    h.backend.delay = 0.3
+    task = asyncio.create_task(h.client.post(CHAT, json=msg(), headers=h.auth(key)))
+    await asyncio.sleep(0.15)
+    fd = os.open(lock, os.O_RDWR)
+    try:
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert (await task).status_code == 200
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free again
+    finally:
+        os.close(fd)
+
+
+async def test_jobs_submit_and_collect_only_by_owner(h):
+    key, other = h.key("a"), h.key("b")
+    r = await h.client.post("/v1/jobs", json=msg(), headers=h.auth(key))
+    assert r.status_code == 202 and r.headers["location"].startswith("/v1/jobs/job_")
+    job_id = r.json()["id"]
+    for _ in range(50):
+        view = (await h.client.get(f"/v1/jobs/{job_id}", headers=h.auth(key))).json()
+        if view["status"] in ("succeeded", "failed"):
+            break
+        await asyncio.sleep(0.02)
+    assert view["status"] == "succeeded" and view["result"]["object"] == "chat.completion"
+    r = await h.client.get(f"/v1/jobs/{job_id}", headers=h.auth(other))
+    assert r.status_code == 404 and r.json()["error"]["code"] == "job_not_found"
+    r = await h.client.post("/v1/jobs", json=msg(stream=True), headers=h.auth(key))
+    assert r.status_code == 400
+
+
+async def test_unknown_path_404(h):
+    r = await h.client.get("/v1/nothing")
+    assert r.status_code == 404 and r.json()["error"]["code"] == "not_found"
+
+
+def test_keys_file_accepts_setup_format_and_sha256_prefix(tmp_path):
+    path = tmp_path / "keys.json"
+    key = "hck_" + "a" * 43
+    path.write_text(json.dumps({"version": 1, "keys": [
+        {"name": "setup", "sha256": hash_key(key), "prefix": key[:8], "models": ["*"],
+         "rpm": 0, "priority": 0, "created": "2026-01-01T00:00:00Z"},
+        {"name": "swap", "sha256": "sha256:" + hash_key("other")},
+    ]}))
+    store = KeyStore(str(path))
+    assert store.lookup(key).name == "setup"
+    assert store.lookup("other").name == "swap"
+    assert store.lookup("nope") is None
+
+
+def test_keys_cli_add_list_revoke(tmp_path, monkeypatch, capsys):
+    from homecooked_ai.cli import main
+    monkeypatch.setenv("KEYS_FILE", str(tmp_path / "keys.json"))
+    assert main(["keys", "add", "laptop", "--models", "m1,m2", "--rpm", "30"]) == 0
+    printed = capsys.readouterr().out
+    key = printed.split()[-1]
+    assert key.startswith("hck_") and len(key) == 47
+    assert oct(os.stat(tmp_path / "keys.json").st_mode)[-3:] == "600"
+    assert key not in (tmp_path / "keys.json").read_text()
+    assert main(["keys", "add", "laptop"]) == 1
+    main(["keys", "list"])
+    listed = capsys.readouterr().out
+    assert "laptop" in listed and key[:8] in listed and key not in listed
+    assert main(["keys", "revoke", "laptop"]) == 0
+    assert KeyStore(str(tmp_path / "keys.json")).lookup(key) is None
+
+
+def test_bad_keys_file_keeps_last_valid_copy(tmp_path):
+    path = tmp_path / "keys.json"
+    store = KeyStore(str(path))
+    key = store.add("a")
+    assert store.lookup(key)
+    path.write_text("{broken")
+    assert store.lookup(key) is not None
+
+
+async def test_backend_timeout_504(h):
+    import httpx
+
+    def slow(request):
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "m1"}]})
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    h.gw.client = httpx.AsyncClient(transport=httpx.MockTransport(slow))
+    key = h.key()
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 504 and r.json()["error"]["code"] == "backend_timeout"
+    assert h.gw.scheduler.slots["backend"].running == 0
