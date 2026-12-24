@@ -1,7 +1,7 @@
-# Landscape: tools close to infer-butler
+# Landscape: tools close to homecooked-ai
 
 Checked on 2026-12-23. This page records what similar tools can do, so that
-infer-butler can borrow good conventions, say honestly how it differs, and
+homecooked-ai can borrow good conventions, say honestly how it differs, and
 avoid rebuilding what already exists. Every claim links to a source in
 [Sources](#sources). The figures for stars, releases and commits come from the
 GitHub API on the same day.
@@ -10,7 +10,7 @@ Main findings:
 
 - **Per-caller keys with no database are no longer unusual.** llama-swap
   (`authFile`, `sha256:` keys, per-key model grants) and openziti/llm-gateway
-  (`key_sha256` in a reloadable file) both offer them. infer-butler should not
+  (`key_sha256` in a reloadable file) both offer them. homecooked-ai should not
   present hashed keys as a unique feature.
 - **A queue in front of a backend the tool does not launch exists, but only for
   Ollama.** ollama-queue-proxy has priority tiers bound to each key and a
@@ -19,7 +19,7 @@ Main findings:
   no queue when the backend is busy.
 - **Backends already queue internally.** Ollama queues up to 512 requests and
   then returns 503. llama-server defers requests when all its slots are busy.
-  What infer-butler adds is one limit across several backends and other tools
+  What homecooked-ai adds is one limit across several backends and other tools
   on the machine, priority taken from the key, a wait limit, and a visible
   status.
 - **Nothing found uses a host lock file** that other tools, such as a
@@ -40,7 +40,7 @@ documentation or code we read; it does not prove the feature is absent.
 
 | Tool | OpenAI-compatible API | Anthropic API | Backends | Caller auth | When busy | Concurrency limit |
 |---|---|---|---|---|---|---|
-| infer-butler (planned) | yes | no | Ollama, llama-server, any OpenAI-compatible | per-caller keys, hashed file, no DB | queues (max length, max wait, then 503 + Retry-After) | yes, per backend, default 1 |
+| homecooked-ai (planned) | yes | no | Ollama, llama-server, any OpenAI-compatible | per-caller keys, hashed file, no DB | queues (max length, max wait, then 503 + Retry-After) | yes, per backend, default 1 |
 | [llama-swap](#llama-swap) | yes | yes | servers it launches from `cmd`; remote `peers` (any /v1 server) | none by default; shared `apiKeys`; per-caller keys in `authFile` (SHA-256 allowed), no DB | partial: queues while a model loads or swaps; over a concurrency limit, rejects with 429 | yes, per model (internal default 10) and optional global |
 | [ollama-queue-proxy](#ollama-queue-proxy) | partial: Ollama's own /v1 paths passed through, /v1/embeddings translated | not documented | Ollama only | per-caller keys in config (literal, env or file), no DB; off by default | queues: 3 priority tiers; full queue 429/503 + Retry-After; expired wait 503 | yes, global and per key |
 | [ollamaMQ](#ollamamq) | yes | not documented | Ollama, LM Studio | one optional shared key; users named by unverified `X-User-ID` | queues per user; over 100 waiting, 429 | yes, per model |
@@ -67,7 +67,7 @@ documentation or code we read; it does not prove the feature is absent.
 
 | Tool | Per-key rate limit | Body size limit | Async jobs | Model routing / aliases | Logs content | Front door bundled | Extra infra | Licence | Activity (stars; last release; last commit) |
 |---|---|---|---|---|---|---|---|---|---|
-| infer-butler (planned) | yes | yes (413) | yes (`/v1/jobs`) | aliases and recipes | no, never prompts or outputs | Tailscale Serve/Funnel or Cloudflare Tunnel, Compose profiles | none | MIT | not released |
+| homecooked-ai (planned) | yes | yes (413) | yes (`/v1/jobs`) | aliases and recipes | no, never prompts or outputs | Tailscale Serve/Funnel or Cloudflare Tunnel, Compose profiles | none | MIT | not released |
 | llama-swap | no ("no per-key rate limiting") | yes, `maxRequestBodyMB` 250, 413 | partial (`/v1/videos` only) | yes (aliases, profiles, selectors, peers) | yes: request/response captures, `captureBuffer` default 5 MB; `skipCapture` grant | partial: built-in Tailcat listener (not Tailscale) | none (optional SQLite store) | MIT | 6,585; v286 2026-12-23; 2026-12-23 |
 | ollama-queue-proxy | no (per-key concurrency cap instead) | yes, `max_request_body_mb`; queue bytes capped by `max_queued_mb` (512) | no | partial: picks a host that has the model | not documented | none | optional Valkey (embedding cache) | MIT | 3; v0.5.3 2026-11-06; 2026-11-06 |
 | ollamaMQ | no | yes, 64 MiB default, 413 | no | partial: picks a backend that lists the model | not documented | none | none | MIT | 133; v0.5.0 2026-09-27; 2026-12-15 |
@@ -108,7 +108,7 @@ documentation or code we read; it does not prove the feature is absent.
   per-key rate limit. No host lock. Request/response captures are on by
   default (5 MB buffer). Its remote access is Tailcat, not Tailscale or
   Cloudflare.
-- **Fit:** someone who already runs llama-swap can put infer-butler in front of
+- **Fit:** someone who already runs llama-swap can put homecooked-ai in front of
   it as one OpenAI-compatible backend.
 
 ### ollama-queue-proxy
@@ -154,7 +154,7 @@ documentation or code we read; it does not prove the feature is absent.
 
 - **What it is for:** one OpenAI- and Anthropic-format API in front of 100+
   providers, with virtual keys, budgets, spend tracking, fallbacks and routing.
-- **How it fits:** LiteLLM is a router. It can list infer-butler as one
+- **How it fits:** LiteLLM is a router. It can list homecooked-ai as one
   OpenAI-compatible deployment (`model: openai/<name>`,
   `api_base: http://host:port/v1`, `api_key: os.environ/VAR`).
 - **Copy:** the OpenAI error envelope, and 429 with `retry-after` on its
@@ -242,8 +242,8 @@ documentation or code we read; it does not prove the feature is absent.
 - **What it is for:** a library (`libsy`) that chooses a model for each agent
   request: Auto, Task, Execution and Composite algorithms. It is used through
   Agent Router (Envoy), LiteLLM, NeMo Relay or OpenRouter (`nvidia/switchyard`).
-- **How it fits:** above infer-butler. A router picks "efficient" or "capable",
-  and infer-butler can be the local efficient tier.
+- **How it fits:** above homecooked-ai. A router picks "efficient" or "capable",
+  and homecooked-ai can be the local efficient tier.
 - **Gaps:** pre-1.0. The standalone server is "Demos and local evaluation only;
   not a supported production path". No caller auth or queue of its own.
 
@@ -288,7 +288,7 @@ documentation or code we read; it does not prove the feature is absent.
 - **vLLM:** `--api-key` covers only `/v1`, `/v2`, `/inference` and `/cohere`.
   Its security guide says "Do not rely exclusively on `--api-key`" and
   recommends a reverse proxy.
-- **Fit:** these are infer-butler's backends. Their built-in keys are shared
+- **Fit:** these are homecooked-ai's backends. Their built-in keys are shared
   secrets with no names, limits or priorities.
 
 ### Harbor
@@ -310,7 +310,7 @@ documentation or code we read; it does not prove the feature is absent.
 - **ollama-auth-sidecar** (TadMSTR, MIT): per-client auth for Ollama with no
   queue.
 
-## What only infer-butler does
+## What only homecooked-ai does
 
 Each point is checked against the matrix above.
 

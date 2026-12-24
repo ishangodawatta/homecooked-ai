@@ -1,4 +1,4 @@
-# infer-butler Docker Compose project.
+# homecooked-ai Docker Compose project.
 #
 # SKELETON: the gateway image is not built yet (gateway/ does not exist).
 # Service names, profiles, mounts and variables here are the contract that
@@ -9,13 +9,13 @@
 # cloudflare). All services use host networking so the gateway can reach
 # backends bound to 127.0.0.1 and the front door can reach the gateway there.
 
-name: infer-butler
+name: homecooked-ai
 
 services:
   gateway:
     # SKELETON: gateway/Dockerfile does not exist yet.
     build: ./gateway
-    image: infer-butler-gateway:local
+    image: homecooked-ai-gateway:local
     network_mode: host
     restart: unless-stopped
     env_file: .env
@@ -24,12 +24,12 @@ services:
       KEYS_FILE: /data/keys.json
       CONFIG_FILE: /config/config.toml
       # The host LOCK_FILE is mounted at a fixed path; empty stays empty.
-      LOCK_FILE: ${LOCK_FILE:+/run/infer-butler/lock}
+      LOCK_FILE: ${LOCK_FILE:+/run/homecooked-ai/lock}
     volumes:
       - ./state:/data
       - ./config:/config:ro
       # When LOCK_FILE is empty a placeholder in state/ is mounted and unused.
-      - ${LOCK_FILE:-./state/lock.unused}:/run/infer-butler/lock
+      - ${LOCK_FILE:-./state/lock.unused}:/run/homecooked-ai/lock
     healthcheck:
       test:
         - CMD
@@ -50,7 +50,7 @@ services:
       gateway:
         condition: service_healthy
     environment:
-      TS_HOSTNAME: ${TS_HOSTNAME:-infer-butler}
+      TS_HOSTNAME: ${TS_HOSTNAME:-homecooked-ai}
       TS_AUTHKEY: file:/run/secrets/ts-authkey
       TS_STATE_DIR: /var/lib/tailscale
       # Userspace networking: no /dev/net/tun, no NET_ADMIN, no host routes.

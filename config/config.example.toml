@@ -1,4 +1,4 @@
-# infer-butler optional configuration.
+# homecooked-ai optional configuration.
 # Copy to config/config.toml to use it. Without config.toml the gateway uses
 # one backend, BACKEND_URL from .env, and offers every model that backend lists.
 # Every section is described in README.md, section "config.toml".

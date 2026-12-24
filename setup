@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# infer-butler setup: checks, backend detection, front door, .env, first key,
+# homecooked-ai setup: checks, backend detection, front door, .env, first key,
 # start, health check, test call. Safe to rerun. See README.md, "Quick start".
 #
 # Run ./setup --help for the flags.
@@ -10,7 +10,7 @@ usage() {
   cat <<'EOF'
 Usage: ./setup [options]
 
-Sets up infer-butler on this machine. Interactive by default; with --yes it
+Sets up homecooked-ai on this machine. Interactive by default; with --yes it
 asks nothing and uses flags and defaults. Safe to rerun: an existing .env and
 existing caller keys are kept unless --force is given.
 
@@ -163,7 +163,7 @@ sha256_hex() {
 }
 
 new_key() {
-  printf 'ibk_%s' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
+  printf 'hck_%s' "$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n')"
 }
 
 # list_models URL: print model ids from GET URL/models, one per line.
@@ -226,7 +226,7 @@ elif ! docker info >/dev/null 2>&1; then
   warn "the Docker daemon is not running, or this user may not use it"
 fi
 if [ "$DOCKER_OK" -eq 0 ] && [ "$NO_START" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
-  die "Docker is needed to start infer-butler (or rerun with --no-start)"
+  die "Docker is needed to start homecooked-ai (or rerun with --no-start)"
 fi
 [ "$DOCKER_OK" -eq 1 ] && say "Docker and Compose: ok"
 case "$(uname -s)" in
@@ -404,7 +404,7 @@ envval() {
 }
 GATEWAY_PORT=$(envval GATEWAY_PORT 8642)
 TS_HTTPS_PORT=$(envval TS_HTTPS_PORT 443)
-TS_HOSTNAME=$(envval TS_HOSTNAME infer-butler)
+TS_HOSTNAME=$(envval TS_HOSTNAME homecooked-ai)
 LOCK_FILE=$(get_env "$ENV_FILE" LOCK_FILE)
 [ "$DRY_RUN" -eq 1 ] && [ "$KEEP_ENV" -eq 0 ] && LOCK_FILE=$LOCK_FILE_FLAG
 
@@ -464,7 +464,7 @@ fi
 
 if [ "$has_keys" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
   say "Keeping the existing keys in $KEYS_FILE."
-  say "Add another with: ./butler keys add NAME"
+  say "Add another with: ./homecooked keys add NAME"
 elif [ "$DRY_RUN" -eq 1 ]; then
   [ "$has_keys" -eq 1 ] && dry "back up $KEYS_FILE to $KEYS_FILE.bak.$STAMP"
   dry "create caller key '$KEY_NAME' in $KEYS_FILE (mode 600) and print it once"
@@ -604,7 +604,7 @@ if [ -n "$NEW_KEY" ]; then
   say ""
   say "Example:"
   say "  curl $BASE_URL/chat/completions \\"
-  say "    -H \"Authorization: Bearer \$INFER_BUTLER_KEY\" \\"
+  say "    -H \"Authorization: Bearer \$HOMECOOKED_KEY\" \\"
   say "    -H 'Content-Type: application/json' \\"
   say "    -d '{\"model\": \"MODEL\", \"messages\": [{\"role\": \"user\", \"content\": \"Hello\"}]}'"
   if [ -n "$MODELS" ]; then
@@ -617,5 +617,5 @@ if [ "$STARTED" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   say "Start with: docker compose up -d --build"
 fi
 say ""
-say "Manage keys: ./butler keys list | add NAME | revoke NAME"
+say "Manage keys: ./homecooked keys list | add NAME | revoke NAME"
 say "More:        README.md ($ROOT/README.md)"

@@ -1,6 +1,6 @@
-# infer-butler design (draft)
+# homecooked-ai design (draft)
 
-Working name: `infer-butler`. The name is not final.
+Working name: `homecooked-ai`. The name is not final.
 
 ## Purpose
 
@@ -17,7 +17,7 @@ Setup is one command; any OpenAI SDK works by changing `base_url`.
 ## Non-goals
 
 - Choosing between models per request. Routers such as NVIDIA NeMo Switchyard,
-  LiteLLM or OpenRouter do that; infer-butler is one OpenAI-compatible provider
+  LiteLLM or OpenRouter do that; homecooked-ai is one OpenAI-compatible provider
   they can route to.
 - Downloading, converting or managing model files. The backend does that.
 - Running models itself. It only forwards to a backend that is already running.
@@ -101,9 +101,9 @@ sizes. Never prompts, images or outputs.
 
 ## CLI
 
-`infer-butler keys add NAME [--models ...] [--rpm N] [--priority N]` prints a
+`homecooked-ai keys add NAME [--models ...] [--rpm N] [--priority N]` prints a
 key once; `keys list`; `keys revoke NAME`. Run through
-`docker compose exec gateway infer-butler ...` or a `./butler` wrapper.
+`docker compose exec gateway homecooked-ai ...` or a `./homecooked` wrapper.
 
 ## Setup script
 

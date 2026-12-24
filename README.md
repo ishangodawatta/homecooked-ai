@@ -1,6 +1,6 @@
-# infer-butler
+# homecooked-ai
 
-infer-butler is a small gateway that sits in front of a model server you
+homecooked-ai is a small gateway that sits in front of a model server you
 already run (Ollama, llama.cpp's `llama-server`, or any OpenAI-compatible
 server) and gives each caller its own key, a fair queue and a safe way in from
 your tailnet or the internet. Any OpenAI SDK works with it by changing
@@ -46,8 +46,8 @@ You need Linux, Docker Engine with the Compose plugin, `curl`, and a model
 server already running on this machine (for example Ollama).
 
 ```sh
-git clone <repository URL> infer-butler   # the public URL is not set yet
-cd infer-butler
+git clone <repository URL> homecooked-ai   # the public URL is not set yet
+cd homecooked-ai
 ./setup
 ```
 
@@ -59,20 +59,20 @@ test call. It ends with something like:
 ```text
 == Summary
 Local base URL:  http://127.0.0.1:8642/v1
-Remote base URL: https://infer-butler.example-tailnet.ts.net/v1
+Remote base URL: https://homecooked-ai.example-tailnet.ts.net/v1
 Front door:      Tailscale Serve (your tailnet only)
 
 Caller key 'default' (shown once; store it now, it cannot be shown again):
 
-  ibk_3q0V...
+  hck_3q0V...
 ```
 
 The key is shown once. Store it in your password manager or in an environment
 variable on the calling machine:
 
 ```sh
-export INFER_BUTLER_KEY=ibk_...
-curl http://127.0.0.1:8642/v1/models -H "Authorization: Bearer $INFER_BUTLER_KEY"
+export HOMECOOKED_KEY=hck_...
+curl http://127.0.0.1:8642/v1/models -H "Authorization: Bearer $HOMECOOKED_KEY"
 ```
 
 ### Setup without questions
@@ -117,7 +117,7 @@ from `GET /v1/models`.
 
 ```sh
 curl "$BASE_URL/chat/completions" \
-  -H "Authorization: Bearer $INFER_BUTLER_KEY" \
+  -H "Authorization: Bearer $HOMECOOKED_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model": "gemma3:4b", "messages": [{"role": "user", "content": "Say hello."}]}'
 ```
@@ -130,7 +130,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url=os.environ["BASE_URL"],          # for example http://127.0.0.1:8642/v1
-    api_key=os.environ["INFER_BUTLER_KEY"],
+    api_key=os.environ["HOMECOOKED_KEY"],
     timeout=900,                               # jobs may wait in the queue
 )
 
@@ -156,7 +156,7 @@ import OpenAI from "openai";
 
 const client = new OpenAI({
   baseURL: process.env.BASE_URL,
-  apiKey: process.env.INFER_BUTLER_KEY,
+  apiKey: process.env.HOMECOOKED_KEY,
   timeout: 900_000,
 });
 
@@ -176,10 +176,10 @@ The OpenAI SDKs retry 429 and 5xx responses on their own and honour
 
 ### Behind a router (NVIDIA NeMo Switchyard, LiteLLM)
 
-infer-butler does not choose between models or providers. A router does that,
-and infer-butler is one OpenAI-compatible provider the router can send
+homecooked-ai does not choose between models or providers. A router does that,
+and homecooked-ai is one OpenAI-compatible provider the router can send
 requests to. Give the router a provider entry with the base URL, a key made for
-it (`./butler keys add router`) and the model names from `GET /v1/models`.
+it (`./homecooked keys add router`) and the model names from `GET /v1/models`.
 
 For the LiteLLM proxy, in its `config.yaml`:
 
@@ -188,8 +188,8 @@ model_list:
   - model_name: local-gemma
     litellm_params:
       model: openai/gemma3:4b        # "openai/" means any OpenAI-compatible server
-      api_base: https://infer-butler.example-tailnet.ts.net/v1
-      api_key: os.environ/INFER_BUTLER_KEY
+      api_base: https://homecooked-ai.example-tailnet.ts.net/v1
+      api_key: os.environ/HOMECOOKED_KEY
 ```
 
 For NVIDIA NeMo Switchyard or any other router, add an OpenAI-compatible
@@ -225,13 +225,13 @@ key.
 1. In the Tailscale admin console, enable MagicDNS and HTTPS certificates.
 2. Create an auth key (Settings, Keys). A reusable or one-off key both work;
    the node's state is kept in `state/tailscale/`, so the key is needed only
-   for the first login. Tagging the key (for example `tag:infer-butler`) keeps
+   for the first login. Tagging the key (for example `tag:homecooked-ai`) keeps
    the node independent of your user account.
 3. Run `./setup --front-door tailscale --ts-authkey-file PATH`, or choose
    `tailscale` when asked.
 
-The node joins your tailnet as `TS_HOSTNAME` (default `infer-butler`) and the
-base URL is `https://infer-butler.<your-tailnet>.ts.net/v1`. Setup prints the
+The node joins your tailnet as `TS_HOSTNAME` (default `homecooked-ai`) and the
+base URL is `https://homecooked-ai.<your-tailnet>.ts.net/v1`. Setup prints the
 exact URL once the node is up.
 
 The container uses userspace networking: it needs no `/dev/net/tun`, no
@@ -267,7 +267,7 @@ key as usual:
 ```python
 client = OpenAI(
     base_url="https://llm.example.com/v1",
-    api_key=os.environ["INFER_BUTLER_KEY"],
+    api_key=os.environ["HOMECOOKED_KEY"],
     default_headers={
         "CF-Access-Client-Id": os.environ["CF_ACCESS_CLIENT_ID"],
         "CF-Access-Client-Secret": os.environ["CF_ACCESS_CLIENT_SECRET"],
@@ -288,14 +288,14 @@ hashes; the key itself is shown once, when it is made, and cannot be shown
 again. Changes take effect without a restart.
 
 ```sh
-./butler keys add laptop                                   # all models, no limit
-./butler keys add ci --models gemma3:4b,qwen3:8b --rpm 30  # two models, 30 requests a minute
-./butler keys add batch --priority -1                      # runs after other keys' jobs
-./butler keys list                                         # names, prefixes, limits; never keys
-./butler keys revoke laptop
+./homecooked keys add laptop                                   # all models, no limit
+./homecooked keys add ci --models gemma3:4b,qwen3:8b --rpm 30  # two models, 30 requests a minute
+./homecooked keys add batch --priority -1                      # runs after other keys' jobs
+./homecooked keys list                                         # names, prefixes, limits; never keys
+./homecooked keys revoke laptop
 ```
 
-`./butler` runs `docker compose exec gateway infer-butler ...`, so the gateway
+`./homecooked` runs `docker compose exec gateway homecooked-ai ...`, so the gateway
 must be running.
 
 | Option | Default | Meaning |
@@ -304,7 +304,7 @@ must be running.
 | `--rpm N` | `DEFAULT_RPM` | Requests per minute for this key. `0`: no limit. Over the limit: 429. |
 | `--priority N` | `0` | Higher numbers are taken from the queue first. Equal priorities run in arrival order. A running job is never interrupted. |
 
-Lost a key? Revoke it and add a new one. Keys look like `ibk_` followed by 43
+Lost a key? Revoke it and add a new one. Keys look like `hck_` followed by 43
 random characters; `keys list` shows the first eight characters so you can
 tell them apart.
 
@@ -341,7 +341,7 @@ tell them apart.
 | `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`. |
 | `LOG_FORMAT` | `text` | `text` or `json`. |
-| `TS_HOSTNAME` | `infer-butler` | Tailscale node name. |
+| `TS_HOSTNAME` | `homecooked-ai` | Tailscale node name. |
 | `TS_FUNNEL` | `false` | `true`: Tailscale Funnel (public). `false`: Serve (tailnet only). |
 | `TS_HTTPS_PORT` | `443` | HTTPS port on the tailnet. Funnel allows 443, 8443 or 10000. |
 | `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
@@ -388,7 +388,7 @@ under its own name.
 
 ### `state/keys.json`
 
-Written by `./setup` and `./butler keys`. You should not need to edit it; if
+Written by `./setup` and `./homecooked keys`. You should not need to edit it; if
 you do, the gateway rereads it on change and keeps the last valid copy if the
 new one does not parse.
 
@@ -399,7 +399,7 @@ new one does not parse.
     {
       "name": "laptop",
       "sha256": "<hex SHA-256 of the whole key>",
-      "prefix": "ibk_3q0V",
+      "prefix": "hck_3q0V",
       "models": ["*"],
       "rpm": 0,
       "priority": 0,
@@ -619,7 +619,7 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 |---|---|
 | Setup says no backend was found | Start the model server first, or pass `--backend URL`. Check with `curl http://127.0.0.1:11434/v1/models`. |
 | 502 `backend_unavailable` | The backend is down or on another address. The gateway uses host networking, so `127.0.0.1` means this machine. If the backend runs in its own container, publish its port on the host. |
-| 401 on every call | The header must be `Authorization: Bearer ibk_...`. Check the key's prefix with `./butler keys list`. |
+| 401 on every call | The header must be `Authorization: Bearer hck_...`. Check the key's prefix with `./homecooked keys list`. |
 | 403 `model_not_allowed` | The key was made with `--models`. Make a new key or use an allowed model. |
 | 404 `model_not_found` | Use a name from `GET /v1/models`. Without `config.toml` the names are the backend's own (for Ollama, `gemma3:4b`, not `gemma3`). |
 | 503 `queue_timeout` while nothing seems to run | Another program may hold `LOCK_FILE`: `lslocks \| grep <file>`. Otherwise raise `MAX_WAIT_SECONDS` or lower the load. |
@@ -633,16 +633,16 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 ## How it compares
 
 Routers such as NVIDIA NeMo Switchyard and LiteLLM choose which model or
-provider to call; infer-butler is one OpenAI-compatible provider behind them.
+provider to call; homecooked-ai is one OpenAI-compatible provider behind them.
 llama-swap starts and swaps model servers itself, and can also proxy to
-servers it does not launch. Each part of infer-butler exists in some other
+servers it does not launch. Each part of homecooked-ai exists in some other
 tool. What no tool we found offers together is: a wait queue with per-key
 priority and a wait limit in front of any OpenAI-compatible backend it does
 not launch; an optional host lock file shared with other programs; a hashed
 keys file; and a Tailscale or Cloudflare front door chosen in `.env`.
 
 The full, sourced comparison is in [docs/landscape.md](docs/landscape.md),
-including [what only infer-butler does](docs/landscape.md#what-only-infer-butler-does)
+including [what only homecooked-ai does](docs/landscape.md#what-only-homecooked-ai-does)
 and [what it leaves to others](docs/landscape.md#what-we-deliberately-leave-to-others).
 
 ### What it does not do
