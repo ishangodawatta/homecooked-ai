@@ -236,6 +236,35 @@ write_secret() {
   chmod 600 "$2"
 }
 
+# ts_funnel_allowed: true when the tailnet policy lets this machine use Funnel.
+# Tailscale lists the machine's permissions in "status --json": Funnel shows
+# as the "funnel" attribute and its allowed ports.
+# The status is read first: with pipefail, grep -q stopping early can make
+# the writer fail on a closed pipe, and the check fail although it matched.
+ts_funnel_allowed() {
+  local status
+  status=$("$TAILSCALE" status --json --peers=false 2>/dev/null) || return 1
+  grep -qE '"funnel"[[:space:]]*:|/cap/funnel-ports' <<< "$status"
+}
+
+# funnel_instructions WHO: the one-time change in the tailnet policy.
+funnel_instructions() {
+  say ""
+  say "Tailscale Funnel needs permission in your tailnet policy, once:"
+  say "  1. Open https://login.tailscale.com/admin/acls/file"
+  say "     (Tailscale admin console, Access controls; you must be an admin)."
+  say "  2. In the policy, add this to \"nodeAttrs\" (create the list if it is"
+  say "     missing). It lets your own devices use Funnel; to limit it further,"
+  say "     replace autogroup:member with your user or a tag."
+  say ""
+  say '       {"target": ["autogroup:member"], "attr": ["funnel"]},'
+  say ""
+  say "  3. Save. HTTPS certificates must also be on (admin console, DNS,"
+  say "     HTTPS Certificates)."
+  say "Then rerun this command on $1. Nothing has been changed yet."
+  say ""
+}
+
 # --- 1. Checks --------------------------------------------------------------
 
 step "Checking prerequisites"
@@ -402,6 +431,11 @@ if [ "$FRONT_DOOR" = tailscale-host ]; then
   "$TAILSCALE" status >/dev/null 2>&1 \
     || die "tailscale-host needs this machine's Tailscale running and logged in ('tailscale status' failed)"
   say "This machine's Tailscale: running"
+  if [ "$FUNNEL" -eq 1 ] && ! ts_funnel_allowed; then
+    funnel_instructions "this machine"
+    die "Funnel is not allowed for this machine yet; follow the steps above, then rerun setup"
+  fi
+  [ "$FUNNEL" -eq 1 ] && say "Funnel: allowed for this machine"
 fi
 
 CF_HOSTNAME=$(get_env "$ENV_FILE" CF_HOSTNAME)
@@ -621,13 +655,20 @@ ts_host_mode() {
   if [ "$FUNNEL" -eq 1 ]; then printf funnel; else printf serve; fi
 }
 
-# ts_host_state: empty, ours (already proxies this port to the gateway) or
-# other (some other serve or funnel configuration exists).
+# ts_host_state: for TS_HTTPS_PORT only: empty (nothing serves that port),
+# ours (it already proxies to the gateway) or other (something else serves
+# it). Other ports, such as another app on 443, are left alone either way.
 ts_host_state() {
   local cfg
   cfg=$("$TAILSCALE" serve status --json 2>/dev/null | tr -d ' \t\r\n') || cfg=""
   case "$cfg" in
     ""|"{}") printf empty; return ;;
+  esac
+  # The port's TCP entry is "PORT":{...}; the leading quote keeps 443 from
+  # matching 8443, and Web entries ("host:PORT") from matching at all.
+  case "$cfg" in
+    *"\"$TS_HTTPS_PORT\":{"*) ;;
+    *) printf empty; return ;;
   esac
   case "$cfg" in
     *"\"$TS_HTTPS_PORT\":{\"HTTPS\":true}"*"\"Proxy\":\"http://127.0.0.1:$GATEWAY_PORT\""*) ;;
@@ -864,12 +905,29 @@ else
     if [ "$state" = ours ]; then
       say "This machine's Tailscale already serves the gateway: kept."
     elif [ "$state" = empty ] || [ "$FORCE" -eq 1 ]; then
-      [ "$state" = other ] && warn "--force: changing this machine's existing Tailscale serve configuration"
-      "$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" >/dev/null \
-        || die "'$TS_HOST_CMD' failed; see 'tailscale $(ts_host_mode) status'"
-      say "Turned on: $TS_HOST_CMD"
+      [ "$state" = other ] && warn "--force: replacing what this machine's Tailscale serves on port $TS_HTTPS_PORT"
+      if ts_err=$("$TAILSCALE" "$(ts_host_mode)" --bg "--https=$TS_HTTPS_PORT" "http://127.0.0.1:$GATEWAY_PORT" 2>&1 >/dev/null); then
+        say "Turned on: $TS_HOST_CMD"
+      else
+        case "$ts_err" in
+          *"must be root"*|*"Access denied"*|*"permission denied"*)
+            # Tailscale needs root to change a serve configuration that holds
+            # paths or Unix sockets, even for its operator user.
+            say ""
+            say "This machine's Tailscale needs root to change its serve configuration"
+            say "(it said: $(printf '%s' "$ts_err" | head -n 1))."
+            say "The gateway is running. Turn on the front door once, yourself, with:"
+            say ""
+            say "  sudo $TS_HOST_CMD"
+            say ""
+            say "It changes only port $TS_HTTPS_PORT. Then rerun ./setup to check it."
+            die "the front door is not on yet; run the sudo command above"
+            ;;
+          *) die "'$TS_HOST_CMD' failed: $(printf '%s' "$ts_err" | head -n 1)" ;;
+        esac
+      fi
     else
-      warn "this machine's Tailscale already serves something else; setup left it alone."
+      warn "this machine's Tailscale already serves something else on port $TS_HTTPS_PORT; setup left it alone."
       warn "Check with 'tailscale serve status', then run: $TS_HOST_CMD"
       warn "or rerun setup with --force to let it do so."
     fi

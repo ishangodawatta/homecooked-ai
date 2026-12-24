@@ -159,10 +159,17 @@ cat > "$WORK/tailscale" <<'EOF'
 case "$1 $2" in
   "status "*)
     [ "${TS_STUB_STATUS_RC:-0}" -eq 0 ] || exit "$TS_STUB_STATUS_RC"
-    printf '{"Self": {"DNSName": "node.example-tailnet.ts.net."}}\n'
+    if [ "${TS_STUB_FUNNEL:-1}" = 1 ]; then
+      printf '{"Self": {"DNSName": "node.example-tailnet.ts.net.", "CapMap": {"funnel": null, "https": null}}}\n'
+    else
+      printf '{"Self": {"DNSName": "node.example-tailnet.ts.net.", "CapMap": {"https": null}}}\n'
+    fi
     ;;
   "serve status"|"funnel status") cat "$TS_STUB_CFG" ;;
-  *) printf '%s\n' "$*" >> "$TS_STUB_LOG" ;;
+  *)
+    printf '%s\n' "$*" >> "$TS_STUB_LOG"
+    if [ -n "${TS_STUB_SERVE_ERR:-}" ]; then printf '%s\n' "$TS_STUB_SERVE_ERR" >&2; exit 1; fi
+    ;;
 esac
 EOF
 chmod +x "$WORK/bin/docker" "$WORK/tailscale"
@@ -219,7 +226,7 @@ ts_prepare "$d" --front-door tailscale-host
 sed -i.orig "s/^GATEWAY_PORT=.*/GATEWAY_PORT=$STUB_PORT/" "$d/.env.example" && rm -f "$d/.env.example.orig"
 OUT=$(ts_setup "$d" --force --front-door tailscale-host --backend "$STUB_URL")
 check "tailscale-host --force: changes the existing config" log_is "$SERVE_CALL"
-check "tailscale-host --force: warns that it changes it" contains "$OUT" "changing this machine's existing Tailscale serve"
+check "tailscale-host --force: warns that it changes it" contains "$OUT" "replacing what this machine's Tailscale serves on port 443"
 
 # 12. Funnel uses tailscale funnel, and a Serve-only config is not taken as ours.
 printf '%s\n' "$OURS_CFG" > "$TS_STUB_CFG"
@@ -231,6 +238,35 @@ check "tailscale-host funnel: Serve-only config is not reused" contains "$OUT" "
 printf '{}\n' > "$TS_STUB_CFG"
 OUT=$(ts_setup "$d")
 check "tailscale-host funnel: runs tailscale funnel" log_is "funnel --bg --https=443 http://127.0.0.1:$STUB_PORT"
+
+# 12a. Another app on another port (443) and our port (8443) free: setup
+#      adds its own port without --force and leaves the other alone.
+printf '{"TCP": {"443": {"HTTPS": true}}, "Web": {"node.example-tailnet.ts.net:443": {"Handlers": {"/": {"Proxy": "unix:/run/other.sock"}}}}}\n' > "$TS_STUB_CFG"
+d=$(fresh_copy ts-host-other-port)
+ts_prepare "$d" --front-door tailscale-host
+sed -i.orig "s/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT=8443/" "$d/.env" && rm -f "$d/.env.orig"
+OUT=$(ts_setup "$d")
+check "tailscale-host, other app on 443: serves 8443 without --force" log_is "serve --bg --https=8443 http://127.0.0.1:$STUB_PORT"
+check "tailscale-host, other app on 443: prints the 8443 URL" contains "$OUT" "https://node.example-tailnet.ts.net:8443/v1"
+
+# 12c. Tailscale needs root to change the serve configuration: setup prints
+#      the exact sudo command instead of a bare error.
+printf '{}\n' > "$TS_STUB_CFG"
+OUT=$(TS_STUB_SERVE_ERR="sending serve config: 401 Unauthorized: must be root, or be an operator and able to run 'sudo tailscale' to serve a path or Unix socket" ts_setup "$d")
+check "serve needs root: setup fails" [ $? -ne 0 ]
+check "serve needs root: prints the sudo command" contains "$OUT" "sudo tailscale serve --bg --https=8443 http://127.0.0.1:$STUB_PORT"
+
+# 12b. Funnel not allowed in the tailnet policy: setup stops before writing
+#      anything and prints the one-time policy change.
+d=$(fresh_copy ts-host-no-funnel)
+OUT=$(TS_STUB_FUNNEL=0 ts_setup "$d" --no-start --front-door tailscale-host --funnel --backend "$STUB_URL")
+check "Funnel not allowed: setup fails" [ $? -ne 0 ]
+check "Funnel not allowed: prints the policy change" contains "$OUT" '{"target": ["autogroup:member"], "attr": ["funnel"]}'
+check "Funnel not allowed: says where to make it" contains "$OUT" "https://login.tailscale.com/admin/acls/file"
+check "Funnel not allowed: no .env" [ ! -e "$d/.env" ]
+check "Funnel not allowed: tailscale funnel not called" log_is ""
+OUT=$(TS_STUB_FUNNEL=0 ts_setup "$d" --no-start --front-door tailscale-host --backend "$STUB_URL")
+check "Serve without Funnel permission: setup exits 0" [ $? -eq 0 ]
 
 # 13. The host's Tailscale is not logged in: setup stops before writing .env.
 d=$(fresh_copy ts-host-down)
