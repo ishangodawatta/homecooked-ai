@@ -273,7 +273,23 @@ EOF
 cat > "$WORK/nbin/launchctl" <<'EOF'
 #!/bin/sh
 printf 'launchctl %s\n' "$*" >> "$NATIVE_LOG"
-case "$1" in print) [ "${NATIVE_ACTIVE:-0}" = 1 ] ;; esac
+# Like launchd, bootout returns before the agent is gone: print still finds
+# it twice more, and bootstrap fails with error 5 until it is gone.
+gone="$NATIVE_LOG.bootout"
+case "$1" in
+  bootout) echo 2 > "$gone" ;;
+  print)
+    if [ -f "$gone" ]; then
+      n=$(cat "$gone"); [ "$n" -gt 0 ] || exit 1
+      echo $((n - 1)) > "$gone"; exit 0
+    fi
+    [ "${NATIVE_ACTIVE:-0}" = 1 ] ;;
+  bootstrap)
+    if [ -f "$gone" ] && [ "$(cat "$gone")" -gt 0 ]; then
+      echo "Bootstrap failed: 5: Input/output error" >&2; exit 5
+    fi
+    rm -f "$gone" ;;
+esac
 EOF
 cat > "$WORK/nbin/loginctl" <<'EOF'
 #!/bin/sh
@@ -285,7 +301,7 @@ export NATIVE_LOG="$WORK/native.log"
 # native_setup DIR OS ARGS...: setup with the stubs and HOME in the work folder.
 native_setup() {
   local dir=$1 os=$2; shift 2
-  : > "$NATIVE_LOG"
+  : > "$NATIVE_LOG"; rm -f "$NATIVE_LOG.bootout"
   (cd "$dir" && env -u XDG_CONFIG_HOME PATH="$WORK/nbin:$PATH" HOME="$dir.home" \
     HOMECOOKED_OS="$os" bash ./setup --yes "$@" 2>&1)
 }
@@ -347,6 +363,12 @@ check "no-docker macOS: no warning about the Docker VM and locks" sh -c '! print
 if command -v plutil >/dev/null 2>&1; then
   check "no-docker macOS start: plist is valid" plutil -lint -s "$PLIST"
 fi
+# The agent is loaded: setup unloads it, waits for launchd to let it go,
+# then loads it again (a bootstrap straight after bootout fails).
+OUT=$(NATIVE_ACTIVE=1 native_setup "$d" Darwin)
+check "no-docker macOS rerun while loaded: setup exits 0" [ $? -eq 0 ]
+check "no-docker macOS rerun: agent unloaded, then loaded again" \
+  sh -c 'grep -q "^launchctl bootout" "$1" && tail -n 3 "$1" | grep -q "^launchctl bootstrap"' _ "$NATIVE_LOG"
 
 # 20. Container front doors need Docker.
 d=$(fresh_copy native-ts)

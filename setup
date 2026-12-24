@@ -745,7 +745,14 @@ native_start() {
 EOF
     mv "$file.new" "$file"
     # Reload: stop the old copy if one is loaded, then load this one.
+    # bootout returns before launchd has removed the agent, and bootstrap
+    # fails with error 5 until it has, so wait for it to go (up to 10 s).
     launchctl bootout "gui/$(id -u)/$SERVICE_LABEL" >/dev/null 2>&1 || true
+    local tries=0
+    while native_running && [ "$tries" -lt 20 ]; do
+      sleep 0.5
+      tries=$((tries + 1))
+    done
     launchctl bootstrap "gui/$(id -u)" "$file" \
       || die "launchctl could not load $file"
   else
