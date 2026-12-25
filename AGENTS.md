@@ -17,6 +17,8 @@ built to match it. This file adds only what the README does not say.
 - Setup behaviour and flags: [README, Quick start](README.md#quick-start) and
   [setup](setup).
 - Containers, profiles and mounts: [compose.yaml](compose.yaml).
+- Local and hosted model quality comparison, separate from the gateway:
+  [benchmarks/local-model-comparison](benchmarks/local-model-comparison/README.md).
 
 ## The README is the contract
 
