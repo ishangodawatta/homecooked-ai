@@ -1,0 +1,120 @@
+{
+  "tc1_no_reply": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 9.73,
+    "completion_tokens": 182,
+    "prompt_tokens": 446
+  },
+  "tc2_clear_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_zg5castk",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"calendar\":\"family\",\"end\":\"2026-08-14T17:00:00+01:00\",\"start\":\"2026-08-14T16:30:00+01:00\",\"title\":\"Jamie's Dentist Appointment\"}"
+        }
+      }
+    ],
+    "elapsed": 13.24,
+    "completion_tokens": 407,
+    "prompt_tokens": 465
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_kr6zjg9b",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Sure, when would you like Jamie's dentist appointment to be next week? Please share the preferred day and time.\"}"
+        }
+      }
+    ],
+    "elapsed": 7.96,
+    "completion_tokens": 240,
+    "prompt_tokens": 441
+  },
+  "tc4_dedup": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_w0seqz0d",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Which of the duplicate 'Football practice' events should I delete? (The ones on Sat 8 Aug 10:00-11:00)\"}"
+        }
+      }
+    ],
+    "elapsed": 24.7,
+    "completion_tokens": 750,
+    "prompt_tokens": 525
+  },
+  "tc5_chase_group": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_mtln1n7z",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Could you confirm the time on Friday when the form is due? I'll set a reminder for the family group.\"}"
+        }
+      }
+    ],
+    "elapsed": 17.21,
+    "completion_tokens": 520,
+    "prompt_tokens": 456
+  },
+  "tc6_chase_dm": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_odx8d99q",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Could you please specify the date and time for the school form reminder so I can set it up for Dad?\"}"
+        }
+      }
+    ],
+    "elapsed": 8.49,
+    "completion_tokens": 253,
+    "prompt_tokens": 446
+  },
+  "tc7_pr_fix": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_bu1lzlgc",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"title\":\"Fix weekday.py Saturday bug\",\"start\":\"2026-08-03T21:30:00+01:00\",\"end\":\"2026-08-03T21:45:00+01:00\"}"
+        }
+      },
+      {
+        "id": "call_6be7ivnk",
+        "index": 1,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Should Saturday (index 5) be excluded from weekdays? Current code treats it as a weekday.\"}"
+        }
+      }
+    ],
+    "elapsed": 12.27,
+    "completion_tokens": 362,
+    "prompt_tokens": 539
+  }
+}

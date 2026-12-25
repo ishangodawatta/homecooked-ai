@@ -1,0 +1,51 @@
+{
+  "tc1_no_reply": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 3.04,
+    "completion_tokens": 3,
+    "prompt_tokens": 449
+  },
+  "tc2_clear_calendar": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.25,
+    "completion_tokens": 3,
+    "prompt_tokens": 468
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.24,
+    "completion_tokens": 3,
+    "prompt_tokens": 444
+  },
+  "tc4_dedup": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.28,
+    "completion_tokens": 3,
+    "prompt_tokens": 528
+  },
+  "tc5_chase_group": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.25,
+    "completion_tokens": 3,
+    "prompt_tokens": 459
+  },
+  "tc6_chase_dm": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.29,
+    "completion_tokens": 3,
+    "prompt_tokens": 449
+  },
+  "tc7_pr_fix": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 0.46,
+    "completion_tokens": 3,
+    "prompt_tokens": 542
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "tc1_no_reply": {
+    "content": "```\nNO_REPLY\n```",
+    "tool_calls": null,
+    "elapsed": 4.18,
+    "completion_tokens": 7,
+    "prompt_tokens": 708
+  },
+  "tc2_clear_calendar": {
+    "content": "```\n[]\n```",
+    "tool_calls": null,
+    "elapsed": 0.34,
+    "completion_tokens": 5,
+    "prompt_tokens": 727
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "```\n[]\n```",
+    "tool_calls": null,
+    "elapsed": 0.33,
+    "completion_tokens": 5,
+    "prompt_tokens": 703
+  },
+  "tc4_dedup": {
+    "content": "```\n[{'name': 'delete_event', 'arguments': {'event': 'Football Practice (Alex)'}}]\n```",
+    "tool_calls": null,
+    "elapsed": 1.06,
+    "completion_tokens": 26,
+    "prompt_tokens": 787
+  },
+  "tc5_chase_group": {
+    "content": "```\n[]\n```",
+    "tool_calls": null,
+    "elapsed": 0.31,
+    "completion_tokens": 5,
+    "prompt_tokens": 718
+  },
+  "tc6_chase_dm": {
+    "content": "```\nNO_REPLY\n```",
+    "tool_calls": null,
+    "elapsed": 0.36,
+    "completion_tokens": 7,
+    "prompt_tokens": 708
+  },
+  "tc7_pr_fix": {
+    "content": "```\n[]\n```",
+    "tool_calls": null,
+    "elapsed": 0.66,
+    "completion_tokens": 5,
+    "prompt_tokens": 801
+  }
+}

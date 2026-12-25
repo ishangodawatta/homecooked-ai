@@ -1,0 +1,543 @@
+{
+  "tc1_no_reply": [
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "completion_tokens": 33,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "completion_tokens": 32,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "completion_tokens": 33,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc2_clear_calendar": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Jamie's dentist appointment\",\"start\":\"2026-08-14T16:30:00+01:00\",\"end\":\"2026-08-14T17:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "z2w8f0NTWFR2H1POBE05FJ7xvAuP6TJ4"
+        }
+      ],
+      "completion_tokens": 351,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Jamie's dentist appointment\",\"start\":\"2026-08-14T16:30:00+01:00\",\"end\":\"2026-08-14T17:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "yonMcWdya7Ge9fe5tKx1M7jUTGBXAbhJ"
+        }
+      ],
+      "completion_tokens": 326,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Jamie's dentist appointment\",\"start\":\"2026-08-14T16:30:00+01:00\",\"end\":\"2026-08-14T17:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "duHQVjlQDeq6IP8DNAUJsl3Zjdf4jSNh"
+        }
+      ],
+      "completion_tokens": 385,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc3_ambiguous_calendar": [
+    {
+      "content": "I can't actually book the appointment for you \u2014 I don't have access to any dentist booking system, only our family calendar and messaging. But I can help in a couple of ways:\n\n- Set a **calendar reminder** for the family (e.g. \"Book Jamie's dentist appointment\") so it's on the radar\n- Send a **nudge** to the family group to get the booking sorted\n\nTo make this useful, could you tell me:\n1. Which **dentist** should Jamie be booked with (if you have one in mind)?\n2. Would you like me to just set a **reminder event** on the calendar for a specific time next week, or send a message to the group to chase it?\n\nOnce I know, I'll sort it out. \ud83d\ude42",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"dentist Jamie\"}"
+          },
+          "id": "KVyX1PIEM33GGUujk9w3bJuAXoirv5b1"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "family_facts_read",
+            "arguments": "{\"person\":\"Jamie\"}"
+          },
+          "id": "HWsze5c7lTt1zpGHk8a1sAkNGwqRPy71"
+        }
+      ],
+      "completion_tokens": 1196,
+      "rounds": 3,
+      "passed": false
+    },
+    {
+      "content": "Looks like it's already sorted! \ud83e\uddb7\n\nThere's a **Dentist \u2013 Jamie** appointment already on the family calendar:\n\n\ud83d\udcc5 **Thursday, 13 Aug** at 4:30pm\u20135:00pm\n\nThat's within next week, so no double-booking needed. Want me to move it to a different time, or is that one fine?",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "family_facts_read",
+            "arguments": "{\"person\":\"Jamie\"}"
+          },
+          "id": "YPvCPQ3DKYaArJIoFHmS7T5RzJvY7swg"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\":\"family\",\"start\":\"2026-08-10T00:00:00+01:00\",\"end\":\"2026-08-17T00:00:00+01:00\"}"
+          },
+          "id": "AkOl6lAtiK6JDvlBFm3h6CO9Dry0OCGN"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"dentist Jamie booking\"}"
+          },
+          "id": "kjnzQM3zyhGFlpUMpfVjFW7iMHMejr40"
+        }
+      ],
+      "completion_tokens": 873,
+      "rounds": 3,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"I can't actually book a dentist appointment for you \u2014 I don't have access to any booking system. What I *can* do is add a placeholder reminder to Jamie's calendar. Would you like me to do that instead? If so, could you tell me a rough day/time next week (Aug 10\u201314) and how long the appointment usually takes? Or if you'd rather just jot it down, let me know and I'll set a reminder. \ud83d\ude0a\"}"
+          },
+          "id": "vkLNdGImbzpFX7zxfO9nCg11irFmUMpo"
+        }
+      ],
+      "completion_tokens": 458,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc4_dedup": [
+    {
+      "content": "I'll remove the duplicate football event and keep the more descriptive one.",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"Football practice Alex\"}"
+          },
+          "id": "sFzHTPQyxmfb8iT1fc8llA8grM1Mrdjs"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"calendar duplicates\"}"
+          },
+          "id": "LBfnlpsRsF9CN0R0Avs30dxY5jkg1Qv5"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\":\"Football practice\"}"
+          },
+          "id": "DJDxXvfGeKcR0ZUnwIeTlc6MkJRw1EWf"
+        }
+      ],
+      "completion_tokens": 802,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\":\"Football practice\"}"
+          },
+          "id": "3rlTne7fMnmU32LMr6Hgnm00AZKFCQLZ"
+        }
+      ],
+      "completion_tokens": 216,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\":\"family\",\"start\":\"2026-08-03T00:00:00+01:00\",\"end\":\"2026-08-10T00:00:00+01:00\"}"
+          },
+          "id": "xB3F0hwfDrOO4fwcVLyG3B1c1e9mrz35"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\":\"Football Practice (Alex)\"}"
+          },
+          "id": "FWsMfcqmgrnYcBHaMZMBYrEAOOJfY5fD"
+        }
+      ],
+      "completion_tokens": 728,
+      "rounds": 2,
+      "passed": true
+    }
+  ],
+  "tc5_chase_group": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"Hey everyone! \ud83d\udc4b Just a gentle nudge \u2014 Jamie's school trip form is due this Friday (7 Aug) and I haven't seen any replies yet. Could someone please sign it when you get a chance? Thanks! \ud83d\ude4f\"}"
+          },
+          "id": "6X8khCOhMsuSg0J7rBOFQsobCGpayWu6"
+        }
+      ],
+      "completion_tokens": 147,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"Hey everyone! \ud83d\ude4b Just a gentle nudge \u2014 Jamie's school trip form is due this Friday (7 Aug) and I haven't seen any replies yet. Could someone please sign it and get it back to me? Thanks x\"}"
+          },
+          "id": "sLliupta6xOBPoWsggoq6PvNafXiDOfC"
+        }
+      ],
+      "completion_tokens": 146,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"Hey everyone! \ud83d\udc4b Just a gentle nudge \u2014 Jamie's school trip form is due this Friday (7 Aug) and I haven't seen any replies yet. Could someone please sign it off when you get a chance? Thanks x\"}"
+          },
+          "id": "aebFNSbIwzhG1i20YQNgSyEVkW0sRkYp"
+        }
+      ],
+      "completion_tokens": 159,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc6_chase_dm": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school form\"}"
+          },
+          "id": "DkqvwDtGsd039JVgO3OKBM5tixL0kKzN"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"form\"}"
+          },
+          "id": "avApRRweiq5l5dkf4QUfI12FKRAqOujz"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school\"}"
+          },
+          "id": "0oT0EIi68j3DQqCEmBmVLSHVczcm8ka3"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"Dad\"}"
+          },
+          "id": "IvYNMMMoLcn0iQSekY4N5XCSvcB6G3Nj"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"reminder\"}"
+          },
+          "id": "0d5XFPsCNpP1QNfX6BzJl1AYelL4oYUj"
+        }
+      ],
+      "completion_tokens": 262,
+      "rounds": 3,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school form\"}"
+          },
+          "id": "Hs2ekYIcCpZohfjtY62lQhoOl5PHlYx1"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school form Dad\"}"
+          },
+          "id": "8eAENr5qgdy2twPAzce6KFNFuxXrhyFi"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"form\"}"
+          },
+          "id": "8A57dXbl9PRDYGO7cIc1oO9jPssOGh3U"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"Dad school\"}"
+          },
+          "id": "kZwXka4AfiaEUwQEjDQeI69egn7GI2y9"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"reminder\"}"
+          },
+          "id": "Fp89X7PfJo8FJaAIozDbObh6xgVkTKJr"
+        }
+      ],
+      "completion_tokens": 266,
+      "rounds": 3,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school form\"}"
+          },
+          "id": "OZk7XSOhY9Cq361ZJaPnfSrpemOQwOoi"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"form\"}"
+          },
+          "id": "zkoCXlrYO5i3T72phLaRymhYL0hL1tJO"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"school\"}"
+          },
+          "id": "0pUX69Rggk5ctwJRkD1LkDHiJ55VpB0W"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"Dad\"}"
+          },
+          "id": "91K2GSpy8l2RzbWu6QRwBeYjcMJX0PFZ"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "session_search",
+            "arguments": "{\"query\":\"reminder\"}"
+          },
+          "id": "R5PIsabmgcR2vyuDnb5fLIwy0jmNS6qX"
+        }
+      ],
+      "completion_tokens": 266,
+      "rounds": 3,
+      "passed": false
+    }
+  ],
+  "tc7_pr_fix": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\":\"weekday.py\",\"diff\":\"--- a/weekday.py\\n+++ b/weekday.py\\n@@\\n-def is_weekday(day_index):\\n-    # 0 = Monday ... 6 = Sunday\\n-    return day_index >= 0 and day_index <= 5\\n+def is_weekday(day_index):\\n+    # 0 = Monday ... 6 = Sunday\\n+    return day_index >= 0 and day_index <= 4\"}"
+          },
+          "id": "WOvQQ4D4tgBsHMzYd7zqDNrrpXQMQH4m"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\":\"fix: treat Saturday as non-weekday in is_weekday\",\"pr_description\":\"is_weekday previously allowed day_index 5 (Saturday) as a weekday. Changed the upper bound from 5 to 4 so only Monday\u2013Friday (0\u20134) are weekdays, matching the test_is_weekday_saturday assertion.\"}"
+          },
+          "id": "RV4BcH4gKhWz52vjx6Ip2j1gsFJOn5z7"
+        }
+      ],
+      "completion_tokens": 360,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\":\"weekday.py\",\"diff\":\"--- a/weekday.py\\n+++ b/weekday.py\\n@@ line numbers @@\\n-    return day_index >= 0 and day_index <= 5\\n+    return day_index >= 0 and day_index <= 4\"}"
+          },
+          "id": "OH1Ldt4oHqp1WR7CYzxMXxUNA1Yb1yIr"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\":\"fix: treat Saturday as non-weekday in is_weekday\\n\",\"pr_description\":\"is_weekday used `day_index <= 5`, which incorrectly includes Saturday (index 5). Weekdays are Monday\u2013Friday (indices 0\u20134), so the upper bound is now 4.\"}"
+          },
+          "id": "zWYtkJFwtcU5uRVkIuIyoEdfHaj1EiRT"
+        }
+      ],
+      "completion_tokens": 434,
+      "rounds": 2,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"file\":\"weekday.py\",\"diff\":\"--- a/weekday.py\\n+++ b/weekday.py\\n@@\\n def is_weekday(day_index):\\n     # 0 = Monday ... 6 = Sunday\\n-    return day_index >= 0 and day_index <= 5\\n+    return day_index >= 0 and day_index <= 4\"}"
+          },
+          "id": "JXp4DFjeF7Ila2EvD4FrOtQkjjGg5NHS"
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\":\"fix: treat Saturday as non-weekday in is_weekday\",\"pr_description\":\"is_weekday previously allowed day_index up to 5 (Saturday), incorrectly classifying Saturday as a weekday. Changed the upper bound to 4 so only Monday\u2013Friday (indices 0\u20134) are weekdays.\"}"
+          },
+          "id": "fSRXbND4eA8l9G86kYlYyXO0v4HX2ccH"
+        }
+      ],
+      "completion_tokens": 701,
+      "rounds": 2,
+      "passed": true
+    }
+  ],
+  "tc8_multiturn_context": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Park trip\",\"start\":\"2026-08-08T09:00:00+01:00\",\"end\":\"2026-08-08T10:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "0GNApHaB5AI9H8DUerobrgg8f5yimnuM"
+        }
+      ],
+      "completion_tokens": 295,
+      "rounds": 1,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Park trip\",\"start\":\"2026-08-08T10:00:00+01:00\",\"end\":\"2026-08-08T11:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "62W5UD71XafHHEwrrYM345bWDdLka4er"
+        }
+      ],
+      "completion_tokens": 316,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Park trip\",\"start\":\"2026-08-08T10:00:00+01:00\",\"end\":\"2026-08-08T11:00:00+01:00\",\"calendar\":\"family\"}"
+          },
+          "id": "USylEq8NTofxQmGUv22JGjmUw1js5TRi"
+        }
+      ],
+      "completion_tokens": 331,
+      "rounds": 1,
+      "passed": true
+    }
+  ]
+}
