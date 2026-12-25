@@ -1,4 +1,5 @@
 import json
+import os
 import time
 import urllib.request
 
@@ -153,7 +154,9 @@ if __name__ == "__main__":
         r = run(model, name, messages)
         results[name] = r
         print(json.dumps(r, indent=2), flush=True)
-    outpath = f"/tmp/scratchpad/results_{model.replace(':', '_').replace('/', '_')}.json"
+    results_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "pass1")
+    os.makedirs(results_dir, exist_ok=True)
+    outpath = os.path.join(results_dir, f"results_{model.replace(':', '_').replace('/', '_')}.json")
     with open(outpath, "w") as f:
         json.dump(results, f, indent=2)
     print(f"Saved to {outpath}")

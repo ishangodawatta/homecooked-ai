@@ -14,6 +14,7 @@ Endpoints:
     credentials are handled by this script)
 """
 import json
+import os
 import re
 import statistics
 import sys
@@ -421,6 +422,8 @@ if __name__ == "__main__":
     model = sys.argv[2]
     reasoning_mode = sys.argv[3] if len(sys.argv) > 3 else "none"
     base = OLLAMA_BASE if base_name == "ollama" else NOUS_BASE
-    outpath = (f"/tmp/"
-               f"scratchpad/v2_results_{base_name}_{model.replace(':', '_').replace('/', '_')}.json")
+    results_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
+    os.makedirs(results_dir, exist_ok=True)
+    outpath = os.path.join(
+        results_dir, f"v2_results_{base_name}_{model.replace(':', '_').replace('/', '_')}.json")
     run_model(base, model, reasoning_mode, outpath)
