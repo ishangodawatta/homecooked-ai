@@ -6,6 +6,12 @@ members in groups and DMs, multi-turn group context, and a small PR fix -- rathe
 generic benchmarks. Covers both locally-run Ollama models and the free-tier models
 available through the existing Nous Portal subscription.
 
+The cases were written for Hermes, a family assistant agent that is no longer
+in use. They still serve as a realistic agent workload: tool calls, ambiguity
+and multi-turn chat. The Nous Portal route needs Hermes' proxy, so only the
+Ollama route works without Hermes installed. The harness is not part of the
+gateway.
+
 See `RESULTS.md` for findings; this file only covers how to reproduce them.
 
 ## Running it
