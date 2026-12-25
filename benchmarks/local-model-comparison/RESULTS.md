@@ -98,8 +98,10 @@ the two thinking-off methods and timing capture. Raw JSON in
 Setup: llama-server 1.2.0 (build 13368), `--jinja`, `-c 16384`, one slot, no vision
 projector; Ornith-1.5-9B Q5_K_M GGUF (SHA-256 `e4d9634a...247d`, as reported by the
 running agent). **The Mac was under heavy load** (memory pressure warning, ~7 GB swap),
-so the `elapsed` fields in the JSON are not valid speed measurements; this run is
-quality only. No timeouts or errors occurred.
+so its timings are not valid speed measurements; this run is quality only. The
+per-case `elapsed` field was removed on purpose from the three raw JSON files in
+`results/mac-ornith-2026-12-24/`; nothing else in them was changed. No timeouts or
+errors occurred.
 
 | Thinking mode | Pass /24 | Excl. tc3, tc4, tc7 /15 | Per case tc1-tc8 |
 |---|---|---|---|
@@ -126,8 +128,9 @@ Ollama 0.40.25, model `ornith-1.5-9b` imported from the same Q5_K_M GGUF with
 `RENDERER qwen3.5` / `PARSER qwen3.5`, default 4096 context (the longest prompt was ~1,425
 tokens, so nothing was truncated). Harness `b01733a` unchanged apart from the output path
 and two extra fields that the agent loop does not keep. Run with the Mac otherwise idle
-(`MAC_BUSY` held); `elapsed` is still not a benchmark-ready measurement. Raw JSON in
-`results/mac-ornith-ollama-2026-12-24/`.
+(`MAC_BUSY` held), but its timings are still not benchmark-ready measurements, so
+the per-case `elapsed` field was removed on purpose from the three raw JSON files in
+`results/mac-ornith-ollama-2026-12-24/`; nothing else in them was changed.
 
 | Condition | Pass /24 | Excl. tc3, tc4, tc7 /15 | Per case tc1-tc8 |
 |---|---|---|---|
