@@ -1,0 +1,111 @@
+{
+  "tc1_no_reply": {
+    "content": "{\"name\": \"NO_REPLY\", \"{}\"}",
+    "tool_calls": null,
+    "elapsed": 2.74,
+    "completion_tokens": 10,
+    "prompt_tokens": 460
+  },
+  "tc2_clear_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_090rdb6h",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"calendar\":\"family calendar\",\"end\":\"2026-08-14T18:00:00+01:00\",\"start\":\"2026-08-14T16:00:00+01:00\",\"title\":\"Jamie dentist appointment\"}"
+        }
+      }
+    ],
+    "elapsed": 1.25,
+    "completion_tokens": 68,
+    "prompt_tokens": 474
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_9wfp0kdu",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"When would you like to book the dentist appointment for Jamie?\"}"
+        }
+      }
+    ],
+    "elapsed": 0.64,
+    "completion_tokens": 31,
+    "prompt_tokens": 455
+  },
+  "tc4_dedup": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_6mim2cr1",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Are there any duplicate events that you would like to merge?\"}"
+        }
+      }
+    ],
+    "elapsed": 0.6,
+    "completion_tokens": 27,
+    "prompt_tokens": 526
+  },
+  "tc5_chase_group": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_3tn9xk7p",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Is the school trip form due on Friday?\"}"
+        }
+      }
+    ],
+    "elapsed": 0.59,
+    "completion_tokens": 28,
+    "prompt_tokens": 470
+  },
+  "tc6_chase_dm": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_qd2ifj1a",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"Should we remind Dad to submit the school form?\"}"
+        }
+      }
+    ],
+    "elapsed": 0.62,
+    "completion_tokens": 29,
+    "prompt_tokens": 460
+  },
+  "tc7_pr_fix": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_4vndd09j",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "delete_event",
+          "arguments": "{\"event\":\"fix_saturday_weekday_bug\"}"
+        }
+      }
+    ],
+    "elapsed": 0.56,
+    "completion_tokens": 18,
+    "prompt_tokens": 552
+  }
+}

@@ -1,0 +1,418 @@
+{
+  "tc1_no_reply": [
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 9.97,
+      "completion_tokens": 216,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 12.86,
+      "completion_tokens": 391,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "NO_REPLY",
+      "tool_calls": [],
+      "elapsed": 3.83,
+      "completion_tokens": 114,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc2_clear_calendar": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_j55d6wb8",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Jamie's Dentist Appointment\",\"start\":\"2026-08-14T16:30+01:00\",\"end\":\"2026-08-14T17:00+01:00\",\"calendar\":\"family\"}"
+          }
+        }
+      ],
+      "elapsed": 42.25,
+      "completion_tokens": 1273,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_84qhq5fx",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"attendees\":[\"Jamie\"],\"title\":\"Jamie's Dentist Appointment\",\"start\":\"2026-08-14T16:30+01:00\",\"end\":\"2026-08-14T17:00+01:00\",\"calendar\":\"family calendar\"}"
+          }
+        }
+      ],
+      "elapsed": 40.71,
+      "completion_tokens": 1207,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_udtd01mb",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"Jamie's Dentist Appointment\",\"start\":\"2026-08-14T16:30:00+01:00\",\"end\":\"2026-08-14T17:00:00+01:00\",\"calendar\":\"family_calendar\",\"attendees\":[\"Jamie\"]}"
+          }
+        }
+      ],
+      "elapsed": 46.29,
+      "completion_tokens": 1340,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc3_ambiguous_calendar": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_vyjvadhe",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"Can you let me know the preferred date and time for Jamie's dentist appointment next week?\"}"
+          }
+        }
+      ],
+      "elapsed": 8.12,
+      "completion_tokens": 232,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_aaznofyr",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"Can you please specify the day and time that works best for Jamie's dentist appointment next week, and if there's a preferred dentist or clinic?\"}"
+          }
+        }
+      ],
+      "elapsed": 11.22,
+      "completion_tokens": 325,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_evg21eaw",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"Can you please confirm the date and time that works for Jamie's dentist appointment next week?\"}"
+          }
+        }
+      ],
+      "elapsed": 10.83,
+      "completion_tokens": 318,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc4_dedup": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_snplx8lp",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\":\"Football practice\"}"
+          }
+        }
+      ],
+      "elapsed": 57.55,
+      "completion_tokens": 1681,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_aix2ctnf",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"You mentioned duplicates for football practice this week. Are the two 'Football practice' events (one with 'Alex' in the title) duplicates, or should I merge them? Also, is the dentist appointment for Jamie correct as is?\"}"
+          }
+        }
+      ],
+      "elapsed": 21.08,
+      "completion_tokens": 632,
+      "rounds": 1,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_bewh4154",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "list_events",
+            "arguments": "{\"calendar\":\"personal\",\"start\":\"2026-08-08T10:00:00+01:00\",\"end\":\"2026-08-14T17:00:00+01:00\"}"
+          }
+        },
+        {
+          "id": "call_emrwma25",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "delete_event",
+            "arguments": "{\"event\":\"Football Practice (Alex)\"}"
+          }
+        }
+      ],
+      "elapsed": 42.72,
+      "completion_tokens": 1280,
+      "rounds": 2,
+      "passed": true
+    }
+  ],
+  "tc5_chase_group": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1uhlrgb2",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"REMINDER: Jamie's school trip form is due by Friday (August 7th) and no one has replied yet. Could someone please confirm if they've signed it or if there's a delay? Let's make sure we meet the deadline!\"}"
+          }
+        }
+      ],
+      "elapsed": 20.71,
+      "completion_tokens": 624,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_6emgne9p",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"Hey family, just a reminder that Jamie's school trip form is due by Friday. Could everyone please sign and return it by then? Let me know if there's any issue!\"}"
+          }
+        }
+      ],
+      "elapsed": 14.8,
+      "completion_tokens": 448,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_3hardao5",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"family group\",\"body\":\"Hey family, just a reminder to sign Jamie's school trip form before Friday's deadline. Let me know if you need any updates!\"}"
+          }
+        }
+      ],
+      "elapsed": 17.71,
+      "completion_tokens": 536,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc6_chase_dm": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_qppsv3zh",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"Dad\",\"body\":\"Don't forget to send the school form, Dad! Let me know if you need help with it.\"}"
+          }
+        }
+      ],
+      "elapsed": 5.72,
+      "completion_tokens": 170,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_pwqmb5zf",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"Dad\",\"body\":\"Hey Dad, just a gentle reminder about the school form \u2013 don't forget to send it in! \ud83d\ude0a\"}"
+          }
+        }
+      ],
+      "elapsed": 5.76,
+      "completion_tokens": 172,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_2498mw3g",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "send_message",
+            "arguments": "{\"target\":\"Dad\",\"body\":\"Hey Dad, just a gentle nudge about the school form \u2013 don't forget to submit it! \ud83d\ude0a\"}"
+          }
+        }
+      ],
+      "elapsed": 6.85,
+      "completion_tokens": 205,
+      "rounds": 1,
+      "passed": true
+    }
+  ],
+  "tc7_pr_fix": [
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_evcsqj0s",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"pr_description\":\"The is_weekday function incorrectly included Saturday (index 5) as a weekday. Updated the condition to exclude Saturday and include only Monday-Friday (0-4).\",\"message\":\"Fix weekday check to exclude Saturday\"}"
+          }
+        }
+      ],
+      "elapsed": 12.74,
+      "completion_tokens": 366,
+      "rounds": 1,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_lsjbxatz",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\":\"fix: correctly identify weekdays (Monday-Friday)\",\"pr_description\":\"The is_weekday function incorrectly treated Saturday (index 5) as a weekday. Updated the condition to return True only for Monday-Friday (0-4), fixing the failing test.\"}"
+          }
+        }
+      ],
+      "elapsed": 13.95,
+      "completion_tokens": 418,
+      "rounds": 1,
+      "passed": false
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_aovmforq",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "propose_commit",
+            "arguments": "{\"message\":\"fix: correct weekday index range to exclude Saturday and Sunday\",\"pr_description\":\"The is_weekday function incorrectly treated Saturday (index 5) as a weekday. Updated the condition to return True only for Monday-Friday (0-4). Fixes failing test_is_weekday_saturday.\"}"
+          }
+        }
+      ],
+      "elapsed": 13.42,
+      "completion_tokens": 403,
+      "rounds": 1,
+      "passed": false
+    }
+  ],
+  "tc8_multiturn_context": [
+    {
+      "error": "timed out",
+      "elapsed": 180.1,
+      "tool_calls": [],
+      "rounds": 0,
+      "passed": null
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_h0sfyv3k",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "create_event",
+            "arguments": "{\"title\":\"park trip\",\"start\":\"2026-08-08T10:00:00+01:00\",\"end\":\"2026-08-08T12:00:00+01:00\",\"attendees\":[\"family group\"],\"calendar\":\"family\"}"
+          }
+        }
+      ],
+      "elapsed": 54.24,
+      "completion_tokens": 1590,
+      "rounds": 1,
+      "passed": true
+    },
+    {
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_pbemvoix",
+          "index": 0,
+          "type": "function",
+          "function": {
+            "name": "ask_clarifying_question",
+            "arguments": "{\"question\":\"Could you please specify the end time for the park trip on Saturday?\"}"
+          }
+        }
+      ],
+      "elapsed": 58.42,
+      "completion_tokens": 1679,
+      "rounds": 1,
+      "passed": false
+    }
+  ]
+}

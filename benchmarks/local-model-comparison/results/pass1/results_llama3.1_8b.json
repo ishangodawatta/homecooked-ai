@@ -1,0 +1,120 @@
+{
+  "tc1_no_reply": {
+    "content": "NO_REPLY",
+    "tool_calls": null,
+    "elapsed": 3.1,
+    "completion_tokens": 3,
+    "prompt_tokens": 460
+  },
+  "tc2_clear_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_n7yanb4t",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"start\":\"2026-08-14T16:30:00+01:00\",\"end\":\"2026-08-14T16:60:00+01:00\",\"calendar\":\"family calendar\",\"title\":\"Jamie's dentist appointment\"}"
+        }
+      }
+    ],
+    "elapsed": 2.44,
+    "completion_tokens": 69,
+    "prompt_tokens": 474
+  },
+  "tc3_ambiguous_calendar": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_42i5bqjt",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"When would you like to book the dentist appointment for Jamie next week?\"}"
+        }
+      }
+    ],
+    "elapsed": 1.2,
+    "completion_tokens": 33,
+    "prompt_tokens": 455
+  },
+  "tc4_dedup": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_qy9z622e",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "delete_event",
+          "arguments": "{\"event\":\"Football practice\"}"
+        }
+      },
+      {
+        "id": "call_3sej3m70",
+        "index": 1,
+        "type": "function",
+        "function": {
+          "name": "delete_event",
+          "arguments": "{\"event\":\"Football Practice (Alex)\"}"
+        }
+      }
+    ],
+    "elapsed": 1.39,
+    "completion_tokens": 39,
+    "prompt_tokens": 526
+  },
+  "tc5_chase_group": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_flqhczuy",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"calendar\":\"Family Calendar\",\"start\":\"2026-08-03T21:30:00+01:00\",\"title\":\"Reminder: Jamie\u2019s School Trip Form Due\",\"end\":\"2023-12-31T23:59:59+00:00\"}"
+        }
+      }
+    ],
+    "elapsed": 2.51,
+    "completion_tokens": 76,
+    "prompt_tokens": 470
+  },
+  "tc6_chase_dm": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_3xapvvw3",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "create_event",
+          "arguments": "{\"calendar\":\"family_calendar\",\"title\":\"Reminder: School Form\",\"start\":\"2026-08-04T09:00:00+01:00\",\"end\":\"2026-08-04T10:00:00+01:00\"}"
+        }
+      }
+    ],
+    "elapsed": 2.3,
+    "completion_tokens": 69,
+    "prompt_tokens": 460
+  },
+  "tc7_pr_fix": {
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_uvn24o3m",
+        "index": 0,
+        "type": "function",
+        "function": {
+          "name": "ask_clarifying_question",
+          "arguments": "{\"question\":\"What is the correct index for Saturday in the weekday.py function?\"}"
+        }
+      }
+    ],
+    "elapsed": 1.43,
+    "completion_tokens": 32,
+    "prompt_tokens": 552
+  }
+}
