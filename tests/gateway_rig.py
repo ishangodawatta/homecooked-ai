@@ -159,12 +159,14 @@ class Stub:
     """A model server that reads and drops each request, then answers "ok".
 
     Clear `gate` to hold answers back. `arrivals` has the time.monotonic() at
-    which each completion request reached the stub.
+    which each completion request reached the stub. `dropped` counts those whose
+    connection the gateway closed while the answer was held back.
     """
 
     def __init__(self, port: int):
         self.port = port
         self.arrivals: list[float] = []
+        self.dropped = 0
         self.gate = asyncio.Event()
         self.gate.set()
 
@@ -175,6 +177,17 @@ class Stub:
     async def __aexit__(self, *_: object) -> None:
         self.gate.set()
         self._server.close()
+
+    async def _gate_opens(self, reader: asyncio.StreamReader) -> bool:
+        """Wait for the gate. False if the gateway hangs up first."""
+        gate = asyncio.create_task(self.gate.wait())
+        hung_up = asyncio.create_task(reader.read(1))
+        await asyncio.wait((gate, hung_up), return_when=asyncio.FIRST_COMPLETED)
+        opened = gate.done()
+        for task in (gate, hung_up):
+            task.cancel()
+        await asyncio.gather(gate, hung_up, return_exceptions=True)
+        return opened
 
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -191,7 +204,9 @@ class Stub:
                     if not chunk:
                         return
                     left -= len(chunk)
-                await self.gate.wait()
+                if not await self._gate_opens(reader):
+                    self.dropped += 1
+                    return
                 answer = {"object": "chat.completion", "choices": [
                     {"index": 0, "message": {"role": "assistant", "content": "ok"},
                      "finish_reason": "stop"}]}

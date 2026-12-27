@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Whether LOCK_FILE works between the host and the gateway's container.
+"""Whether LOCK_FILE works between the host and the gateway's container, and
+whether callers that disconnect lose their place.
 
 Starts a temporary gateway container with a temporary lock file and a stub
 model server, then takes the lock on the host with flock(1):
@@ -8,6 +9,14 @@ model server, then takes the lock on the host with flock(1):
   3. held past the wait limit, the caller gets 503 queue_timeout, and the next
      request after release succeeds;
   4. while a gateway job runs, "flock -n" on the host fails.
+
+Then callers disconnect from non-streaming requests:
+  5. queued behind a running job: it leaves the queue within 2 s and never
+     reaches the stub, and the caller behind it is served;
+  6. waiting for the host's lock: it never reaches the stub, in the 2 s after
+     the lock is released;
+  7. while its job runs: the gateway closes its request to the stub and frees
+     the slot within 2 s.
 """
 
 from __future__ import annotations
@@ -15,9 +24,11 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
-from gateway_rig import Gateway, Report, Stub, call, chat_body, error_code, run
+from gateway_rig import (HOST, CannotRun, Gateway, Report, Stub, call, chat_body, error_code,
+                         request_head, run)
 
 MAX_WAIT = 5
 
@@ -106,12 +117,108 @@ async def gateway_holds(gw: Gateway, stub: Stub, report: Report) -> None:
                  "job finished: the host can take the lock again")
 
 
+async def send_only(gw: Gateway) -> asyncio.StreamWriter:
+    """Send a whole request and return its connection, for closing early."""
+    _, writer = await asyncio.open_connection(HOST, gw.port)
+    body = chat_body()
+    writer.write(request_head("POST", "/v1/chat/completions", gw.keys["main"], len(body)) + body)
+    await writer.drain()
+    return writer
+
+
+async def status_within(gw: Gateway, wanted: Callable[[dict], bool], timeout: float) -> bool:
+    """Whether /status satisfies `wanted` before the timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        _, _, status = await call(gw.port, gw.keys["main"], method="GET", path="/status")
+        if wanted(status):
+            return True
+        if time.monotonic() > deadline:
+            return False
+        await asyncio.sleep(0.05)
+
+
+def queued(count: int) -> Callable[[dict], bool]:
+    return lambda status: status["queue"]["length"] == count
+
+
+def idle(status: dict) -> bool:
+    return status["queue"]["length"] == 0 and status["backends"][0]["running"] == 0
+
+
+async def need(gw: Gateway, wanted: Callable[[dict], bool], what: str) -> None:
+    if not await status_within(gw, wanted, 10):
+        raise CannotRun(f"set-up: {what}")
+
+
+async def leaves_the_queue(gw: Gateway, stub: Stub, report: Report) -> None:
+    seen = len(stub.arrivals)
+    stub.gate.clear()
+    running = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body()))
+    try:
+        if not await reached(stub, seen + 1):
+            raise CannotRun("set-up: the first job did not start")
+        leaver = await send_only(gw)
+        await need(gw, queued(1), "the caller that leaves was not queued")
+        behind = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body()))
+        await need(gw, queued(2), "the caller behind it was not queued")
+        leaver.close()
+        report.check(await status_within(gw, queued(1), 2),
+                     "disconnect while queued: it leaves the queue within 2 s")
+    finally:
+        stub.gate.set()
+    statuses = [(await task)[0] for task in (running, behind)]
+    await need(gw, idle, "the gateway did not become idle")
+    report.check(statuses == [200, 200],
+                 "disconnect while queued: the other two callers are served", statuses)
+    report.check(len(stub.arrivals) == seen + 2,
+                 "disconnect while queued: it never reaches the stub",
+                 f"{len(stub.arrivals) - seen} requests reached it, expected 2")
+
+
+async def leaves_the_lock(gw: Gateway, stub: Stub, report: Report) -> None:
+    seen = len(stub.arrivals)
+    lock = HostLock(gw.lock_path)
+    try:
+        leaver = await send_only(gw)
+        await need(gw, lambda s: s["backends"][0]["running"] == 1,
+                   "the caller did not get as far as the lock")
+        leaver.close()
+        await asyncio.sleep(1)
+    finally:
+        lock.release()
+    await asyncio.sleep(2)
+    report.check(len(stub.arrivals) == seen,
+                 "disconnect while waiting for the lock: it never reaches the stub")
+    await need(gw, idle, "the gateway did not become idle")
+
+
+async def leaves_while_running(gw: Gateway, stub: Stub, report: Report) -> None:
+    seen, dropped = len(stub.arrivals), stub.dropped
+    stub.gate.clear()
+    try:
+        leaver = await send_only(gw)
+        if not await reached(stub, seen + 1):
+            raise CannotRun("set-up: the job did not start")
+        leaver.close()
+        freed = await status_within(gw, idle, 2)
+        report.check(freed, "disconnect while running: the slot is free within 2 s")
+        report.check(stub.dropped == dropped + 1,
+                     "disconnect while running: the request to the stub is closed")
+    finally:
+        stub.gate.set()
+    await need(gw, idle, "the gateway did not become idle")
+
+
 async def main(gw: Gateway, report: Report) -> None:
     async with Stub(gw.stub_port) as stub:
         for turn in (1, 2, 3):
             await held_then_released(gw, stub, report, turn)
         await past_the_wait_limit(gw, stub, report)
         await gateway_holds(gw, stub, report)
+        await leaves_the_queue(gw, stub, report)
+        await leaves_the_lock(gw, stub, report)
+        await leaves_while_running(gw, stub, report)
 
 
 if __name__ == "__main__":
