@@ -650,7 +650,8 @@ Response `202 Accepted`, with `Location: /v1/jobs/{id}`:
 {"id": "job_8fK2...", "object": "job", "status": "queued", "created": 1767225600, "model": "gemma3:4b"}
 ```
 
-The job counts towards `MAX_QUEUE` and `MAX_WAIT_SECONDS` like any other.
+The job counts towards `MAX_QUEUE` and `MAX_WAIT_SECONDS` like any other. Once
+accepted it runs whether or not the caller stays connected.
 
 ### `GET /v1/jobs/{id}`
 
@@ -794,6 +795,9 @@ token counts when the backend reports them:
 ```text
 2026-01-01T12:00:05Z info request id=req_5Tg1 key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
 ```
+
+`status=499` means that the caller disconnected before the gateway answered; no
+caller receives it.
 
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.

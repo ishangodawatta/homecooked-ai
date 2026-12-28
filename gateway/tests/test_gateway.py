@@ -5,6 +5,7 @@ import os
 
 import pytest
 
+from conftest import Caller, until
 from homecooked_ai.keys import KeyStore, hash_key
 
 CHAT = "/v1/chat/completions"
@@ -468,3 +469,82 @@ def test_cli_reports_a_bad_setting(monkeypatch, capsys):
     monkeypatch.setenv("CORS_ORIGINS", "*")
     assert main(["keys", "list"]) == 1
     assert "bad setting" in capsys.readouterr().err
+
+
+# --- Callers that disconnect ------------------------------------------------
+
+PATHS = [CHAT, "/v1/responses"]
+
+
+def slot(h):
+    return h.gw.scheduler.slots["backend"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("path", PATHS)
+async def test_caller_that_leaves_the_queue_loses_its_place(h, path, stream):
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, tag="first"))
+    await until(lambda: h.backend.running == 1)
+    leaver = Caller(h, path, key, msg(input="x", stream=stream, tag="leaver"))
+    await until(lambda: slot(h).waiting == 1)
+    behind = Caller(h, CHAT, key, msg(tag="behind"))
+    await until(lambda: slot(h).waiting == 2)
+    leaver.leave()
+    await until(lambda: slot(h).waiting == 1)
+    await asyncio.wait_for(leaver.task, 1)
+    assert h.backend.running == 1  # it left before the first job finished
+    await asyncio.wait_for(asyncio.gather(first.task, behind.task), 2)
+    assert (first.status, behind.status) == (200, 200)
+    assert [b["tag"] for b in h.backend.received] == ["first", "behind"]
+    assert slot(h).running == 0
+    assert any(f"path={path}" in line and "status=499" in line for line in h.log_lines)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_caller_that_leaves_while_waiting_for_the_lock(make, tmp_path, stream):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        leaver = Caller(h, CHAT, h.key(), msg(stream=stream))
+        await until(lambda: slot(h).running == 1)
+        leaver.leave()
+        await asyncio.wait_for(leaver.task, 1)
+        assert slot(h).running == 0
+    finally:
+        os.close(fd)
+    await asyncio.sleep(0.4)  # longer than the gateway's 0.25 s between tries
+    assert h.backend.received == []
+    assert not h.gw.lock.held_elsewhere() and h.gw.lock._holders == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_caller_that_leaves_while_running_frees_the_slot(make, tmp_path, stream):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    key = h.key()
+    leaver = Caller(h, CHAT, key, msg(delay=30, stream=stream))
+    await until(lambda: h.backend.running == 1)
+    leaver.leave()
+    await until(lambda: h.backend.running == 0)  # the backend request is closed
+    await asyncio.wait_for(leaver.task, 1)
+    assert slot(h).running == 0 and h.gw.lock._holders == 0
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 200
+    assert "SECRET-PROMPT" not in "\n".join(h.log_lines)
+
+
+async def test_job_survives_its_submitter_leaving(h):
+    key = h.key()
+    submitter = Caller(h, "/v1/jobs", key, msg(delay=0.1))
+    await until(lambda: h.backend.running == 1)
+    submitter.leave()
+    await asyncio.wait_for(submitter.task, 1)
+    assert submitter.status == 202
+    job, = h.gw.jobs.values()
+    await until(lambda: job.finished is not None)
+    assert job.status == "succeeded" and slot(h).running == 0

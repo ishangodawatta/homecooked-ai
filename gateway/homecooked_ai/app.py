@@ -8,7 +8,9 @@ import json
 import secrets
 import time
 from collections import defaultdict, deque
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 import httpx
 from starlette.applications import Starlette
@@ -23,6 +25,8 @@ from .keys import Key, KeyStore
 from .logs import Log
 from .scheduler import HostLock, QueueFull, QueueTimeout, Scheduler
 from .settings import Settings
+
+T = TypeVar("T")
 
 
 class ApiError(Exception):
@@ -303,6 +307,31 @@ def _rid() -> str:
     return "req_" + secrets.token_urlsafe(9)
 
 
+async def _disconnected(request: Request) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def while_connected(request: Request, work: Coroutine[None, None, T]) -> T:
+    """Run `work`, cancelling it with ClientDisconnect if the caller leaves.
+
+    For use once the request body has been read. Work that finishes in spite of
+    being cancelled is returned as usual, so that a slot it took is not lost.
+    """
+    task = asyncio.create_task(work)
+    watcher = asyncio.create_task(_disconnected(request))
+    try:
+        await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        watcher.cancel()
+        while not task.done():  # again if need be: a wait can swallow one cancellation
+            task.cancel()
+            await asyncio.wait({task}, timeout=1)
+    if task.cancelled():
+        raise ClientDisconnect
+    return task.result()
+
+
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def chat(request: Request) -> Response:
@@ -317,23 +346,28 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
             p = await gw.prepare(request, key, api)
-            wait = await gw.admit(p)
+            wait = await while_connected(request, gw.admit(p))
         except ApiError as e:
             gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
             return e.response(rid)
         except ClientDisconnect:
+            gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{api}")
             return Response(status_code=499)
         headers = {"X-Request-Id": rid, "X-Queue-Wait-Ms": str(int(wait * 1000))}
         started = time.monotonic()
         if not p.stream:
             try:
-                status, content, ctype = await gw.run_buffered(p)
+                status, content, ctype = await while_connected(request, gw.run_buffered(p))
             except ApiError as e:
                 await gw.finish(p, None)
                 gw.log_request(rid, p, key, e.status, wait, time.monotonic() - started, 0)
                 resp = e.response(rid)
                 resp.headers["X-Queue-Wait-Ms"] = headers["X-Queue-Wait-Ms"]
                 return resp
+            except ClientDisconnect:
+                await gw.finish(p, None)
+                gw.log_request(rid, p, key, 499, wait, time.monotonic() - started, 0)
+                return Response(status_code=499)
             except BaseException:
                 await gw.finish(p, None)
                 raise
@@ -343,11 +377,16 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:
-            upstream = await gw.send(p)
+            # Until the backend answers; StreamingResponse watches from then on.
+            upstream = await while_connected(request, gw.send(p))
         except ApiError as e:
             await gw.finish(p, None)
             gw.log_request(rid, p, key, e.status, wait, None, 0)
             return e.response(rid)
+        except ClientDisconnect:
+            await gw.finish(p, None)
+            gw.log_request(rid, p, key, 499, wait, None, 0)
+            return Response(status_code=499)
         except BaseException:
             await gw.finish(p, None)
             raise
@@ -453,6 +492,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                                retry_after=gw.scheduler.retry_after())
         except ApiError as e:
             return e.response(rid)
+        except ClientDisconnect:  # before the whole job had arrived
+            return Response(status_code=499)
         job = Job("job_" + secrets.token_urlsafe(12), key.name, p.model, int(time.time()))
         gw.jobs[job.id] = job
         job.task = asyncio.create_task(run_job(job, p))

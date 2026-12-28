@@ -145,3 +145,43 @@ def make(tmp_path):
         return harness
 
     yield factory
+
+
+class Caller:
+    """A caller that can disconnect, which httpx's in-process client cannot.
+
+    Speaks ASGI to the gateway: sends the whole request at once, then stays
+    connected until leave().
+    """
+
+    def __init__(self, h: Harness, path: str, key: str, body: dict):
+        self.status: int | None = None
+        self._gone = asyncio.Event()
+        self._messages = [{"type": "http.request", "body": json.dumps(body).encode(),
+                           "more_body": False}]
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                 "http_version": "1.1", "method": "POST", "scheme": "http", "path": path,
+                 "raw_path": path.encode(), "root_path": "", "query_string": b"",
+                 "headers": [(b"authorization", f"Bearer {key}".encode())],
+                 "client": ("127.0.0.1", 1), "server": ("gw", 80)}
+        self.task = asyncio.create_task(h.app(scope, self._receive, self._send))
+
+    async def _receive(self) -> dict:
+        if self._messages:
+            return self._messages.pop()
+        await self._gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def _send(self, message: dict) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+
+    def leave(self) -> None:
+        self._gone.set()
+
+
+async def until(condition, timeout: float = 2) -> None:
+    """Wait until condition() holds; fail the test if it does not in time."""
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.005)
