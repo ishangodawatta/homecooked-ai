@@ -159,13 +159,16 @@ class Stub:
     """A model server that reads and drops each request, then answers "ok".
 
     Clear `gate` to hold answers back. `arrivals` has the time.monotonic() at
-    which each completion request reached the stub. `dropped` counts those whose
+    which each completion request reached the stub. `texts` has the message of
+    each one read in full, in the same order ("" for a large one, which is not
+    kept). `dropped` counts those whose
     connection the gateway closed while the answer was held back.
     """
 
     def __init__(self, port: int):
         self.port = port
         self.arrivals: list[float] = []
+        self.texts: list[str] = []
         self.dropped = 0
         self.gate = asyncio.Event()
         self.gate.set()
@@ -199,11 +202,15 @@ class Stub:
                 self.arrivals.append(time.monotonic())
                 left = next((int(line.split(":", 1)[1]) for line in head.split("\r\n")
                              if line.lower().startswith("content-length:")), 0)
+                small, kept = left <= 65536, b""
                 while left > 0:
                     chunk = await reader.read(min(left, 65536))
                     if not chunk:
                         return
                     left -= len(chunk)
+                    if small:
+                        kept += chunk
+                self.texts.append(json.loads(kept)["messages"][0]["content"] if small else "")
                 if not await self._gate_opens(reader):
                     self.dropped += 1
                     return
@@ -228,12 +235,12 @@ def request_head(method: str, path: str, key: str | None, length: int) -> bytes:
     return ("\r\n".join(lines) + "\r\n\r\n").encode()
 
 
-def chat_body(model: str = MODEL, size: int = 0) -> bytes:
-    """A chat request, padded to exactly `size` bytes when size is given."""
+def chat_body(model: str = MODEL, size: int = 0, text: str = "") -> bytes:
+    """A chat request saying `text`, or padded to exactly `size` bytes."""
     def build(text: str) -> bytes:
         return json.dumps({"model": model,
                            "messages": [{"role": "user", "content": text}]}).encode()
-    return build("x" * max(1, size - len(build(""))))
+    return build(text or "x" * max(1, size - len(build(""))))
 
 
 async def call(port: int, key: str | None, body: bytes = b"", method: str = "POST",

@@ -12,7 +12,7 @@ model server, then takes the lock on the host with flock(1):
 
 Then callers disconnect from non-streaming requests:
   5. queued behind a running job: it leaves the queue within 2 s and never
-     reaches the stub, and the caller behind it is served;
+     reaches the stub, and the caller behind it is served next;
   6. waiting for the host's lock: it never reaches the stub, in the 2 s after
      the lock is released;
   7. while its job runs: the gateway closes its request to the stub and frees
@@ -117,10 +117,10 @@ async def gateway_holds(gw: Gateway, stub: Stub, report: Report) -> None:
                  "job finished: the host can take the lock again")
 
 
-async def send_only(gw: Gateway) -> asyncio.StreamWriter:
+async def send_only(gw: Gateway, text: str = "") -> asyncio.StreamWriter:
     """Send a whole request and return its connection, for closing early."""
     _, writer = await asyncio.open_connection(HOST, gw.port)
-    body = chat_body()
+    body = chat_body(text=text)
     writer.write(request_head("POST", "/v1/chat/completions", gw.keys["main"], len(body)) + body)
     await writer.drain()
     return writer
@@ -152,15 +152,15 @@ async def need(gw: Gateway, wanted: Callable[[dict], bool], what: str) -> None:
 
 
 async def leaves_the_queue(gw: Gateway, stub: Stub, report: Report) -> None:
-    seen = len(stub.arrivals)
+    seen, read = len(stub.arrivals), len(stub.texts)
     stub.gate.clear()
-    running = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body()))
+    running = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body(text="running")))
     try:
         if not await reached(stub, seen + 1):
             raise CannotRun("set-up: the first job did not start")
-        leaver = await send_only(gw)
+        leaver = await send_only(gw, "leaver")
         await need(gw, queued(1), "the caller that leaves was not queued")
-        behind = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body()))
+        behind = asyncio.create_task(call(gw.port, gw.keys["main"], chat_body(text="behind")))
         await need(gw, queued(2), "the caller behind it was not queued")
         leaver.close()
         report.check(await status_within(gw, queued(1), 2),
@@ -171,6 +171,9 @@ async def leaves_the_queue(gw: Gateway, stub: Stub, report: Report) -> None:
     await need(gw, idle, "the gateway did not become idle")
     report.check(statuses == [200, 200],
                  "disconnect while queued: the other two callers are served", statuses)
+    report.check(stub.texts[read:read + 2] == ["running", "behind"],
+                 "disconnect while queued: the caller behind it is served next",
+                 f"reached the stub: {', '.join(stub.texts[read:])}")
     report.check(len(stub.arrivals) == seen + 2,
                  "disconnect while queued: it never reaches the stub",
                  f"{len(stub.arrivals) - seen} requests reached it, expected 2")
