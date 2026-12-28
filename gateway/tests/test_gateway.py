@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -896,6 +897,16 @@ def test_held_limit_must_fit_one_body(monkeypatch):
     monkeypatch.setenv("MAX_HELD_MB", "256")
     with pytest.raises(ValueError, match="MAX_HELD_MB"):
         Settings.from_env()
+
+
+def test_new_install_can_raise_the_body_limit_alone(monkeypatch):
+    """setup copies .env.example to .env, so a number there would be a setting."""
+    from homecooked_ai.settings import Settings, load_env_file
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    load_env_file(str(Path(__file__).parents[2] / ".env.example"))
+    assert Settings.from_env().max_held_mb == 256
+    os.environ["MAX_BODY_MB"] = "300"
+    assert Settings.from_env().max_held_mb == 300
 
 
 class Trickler(Caller):

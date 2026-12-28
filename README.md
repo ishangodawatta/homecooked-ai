@@ -516,7 +516,7 @@ tell them apart.
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
 | `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
 | `MAX_BODY_MB` | `20` | Largest request body, in MiB. Beyond this: 413. |
-| `MAX_HELD_MB` | `256` | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. Empty or unset: 256, or `MAX_BODY_MB` if that is larger. A value below `MAX_BODY_MB` is an error. See [Limits](#limits). |
+| `MAX_HELD_MB` | empty | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. Empty: 256, or `MAX_BODY_MB` if that is larger. A number below `MAX_BODY_MB` is an error, and the gateway does not start: if your `.env` says `MAX_HELD_MB=256`, empty it before you raise `MAX_BODY_MB` above 256. See [Limits](#limits). |
 | `DEFAULT_RPM` | `0` | Requests per minute for keys without their own `rpm`. `0`: no limit. |
 | `JOB_TTL_SECONDS` | `3600` | How long a finished `/v1/jobs` result is kept. |
 | `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
