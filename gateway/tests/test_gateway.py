@@ -771,11 +771,15 @@ async def test_every_ending_gives_its_memory_back(make):
 
 def test_held_limit_must_fit_one_body(monkeypatch):
     from homecooked_ai.settings import Settings
+    monkeypatch.setenv("MAX_HELD_MB", "")
+    assert Settings.from_env().max_held_mb == 256
     monkeypatch.setenv("MAX_BODY_MB", "300")
+    assert Settings.from_env().max_held_mb == 300
+    monkeypatch.delenv("MAX_HELD_MB")
+    assert Settings.from_env().max_held_mb == 300
+    monkeypatch.setenv("MAX_HELD_MB", "256")
     with pytest.raises(ValueError, match="MAX_HELD_MB"):
         Settings.from_env()
-    monkeypatch.setenv("MAX_HELD_MB", "300")
-    assert Settings.from_env().max_held_mb == 300
 
 
 class Trickler(Caller):

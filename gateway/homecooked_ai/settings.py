@@ -86,6 +86,7 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        max_body_mb = _int("MAX_BODY_MB", 20)
         return cls(
             host=_str("GATEWAY_HOST", "127.0.0.1"),
             port=_int("GATEWAY_PORT", 8642),
@@ -95,8 +96,8 @@ class Settings:
             max_concurrency=_int("MAX_CONCURRENCY", 1),
             max_queue=_int("MAX_QUEUE", 32),
             max_wait=_int("MAX_WAIT_SECONDS", 300),
-            max_body_mb=_int("MAX_BODY_MB", 20),
-            max_held_mb=_int("MAX_HELD_MB", 256),
+            max_body_mb=max_body_mb,
+            max_held_mb=_int("MAX_HELD_MB", max(256, max_body_mb)),
             default_rpm=_int("DEFAULT_RPM", 0),
             job_ttl=_int("JOB_TTL_SECONDS", 3600),
             lock_file=_str("LOCK_FILE", ""),
