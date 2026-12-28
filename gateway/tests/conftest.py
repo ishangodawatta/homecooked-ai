@@ -16,6 +16,11 @@ from homecooked_ai.logs import Log
 from homecooked_ai.settings import Settings
 
 
+async def pieces(chunks: list[bytes]):
+    for chunk in chunks:
+        yield chunk
+
+
 class FakeBackend:
     """An OpenAI-compatible stub. Records what it received; can be slowed down."""
 
@@ -27,6 +32,7 @@ class FakeBackend:
         self.max_running = 0
         self.fail_status: int | None = None
         self.paths: list[str] = []
+        self.stream: list[bytes] | None = None  # sent as they are, in these pieces
 
     def app(self) -> Starlette:
         async def models(request: Request):
@@ -46,6 +52,8 @@ class FakeBackend:
                 return JSONResponse({"error": {"message": "bad", "type": "invalid_request_error",
                                                "param": None, "code": "bad"}},
                                     status_code=self.fail_status)
+            if body.get("stream") and self.stream is not None:
+                return StreamingResponse(pieces(self.stream), media_type="text/event-stream")
             if body.get("stream"):
                 async def events():
                     for word in ["a", "b"]:
@@ -68,6 +76,8 @@ class FakeBackend:
                 return JSONResponse({"error": {"message": "bad", "type": "invalid_request_error",
                                                "param": None, "code": "bad"}},
                                     status_code=self.fail_status)
+            if body.get("stream") and self.stream is not None:
+                return StreamingResponse(pieces(self.stream), media_type="text/event-stream")
             if body.get("stream"):
                 async def events():
                     yield ("event: response.output_text.delta\n"

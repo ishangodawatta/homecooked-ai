@@ -25,6 +25,7 @@ from .keys import Key, KeyStore
 from .logs import Log
 from .scheduler import BodyMemory, BodyShare, HostLock, QueueFull, QueueTimeout, Scheduler
 from .settings import Settings
+from .usage import Counts, StreamUsage, token_counts
 
 T = TypeVar("T")
 
@@ -359,14 +360,8 @@ class Gateway:
 
     def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
                     wait: float | None, ran: float | None, bytes_out: int,
-                    content: bytes | None = None, path: str = "") -> None:
-        tokens_in = tokens_out = None
-        if content:
-            with contextlib.suppress(ValueError, AttributeError, TypeError):
-                usage = json.loads(content).get("usage") or {}
-                # Chat Completions names, then the Responses API's.
-                tokens_in = usage.get("prompt_tokens", usage.get("input_tokens"))
-                tokens_out = usage.get("completion_tokens", usage.get("output_tokens"))
+                    tokens: Counts = (None, None), path: str = "") -> None:
+        tokens_in, tokens_out = tokens
         if not path and p:
             path = f"/v1/{p.api}"
         self.log.emit(
@@ -462,6 +457,13 @@ class RelayResponse(StreamingResponse):
 
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
+    def refuse(rid: str, e: ApiError, path: str, key: Key | None = None,
+               p: Prepared | None = None) -> Response:
+        """Log a refused call and answer it. `path` is a route, never the path as
+        sent, which could hold anything."""
+        gw.log_request(rid, p, key, e.status, None, None, 0, path=path)
+        return e.response(rid)
+
     async def chat(request: Request) -> Response:
         return await relay_api(request, CHAT)
 
@@ -477,8 +479,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             wait = await while_connected(request, gw.admit(p),
                                          undo=lambda _: gw.finish(p, None))
         except ApiError as e:
-            gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
-            return e.response(rid)
+            return refuse(rid, e, f"/v1/{api}", key, p)
         except ClientDisconnect:
             gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{api}")
             return Response(status_code=499)
@@ -502,7 +503,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 raise
             ran = time.monotonic() - started
             await gw.finish(p, ran)
-            gw.log_request(rid, p, key, status, wait, ran, len(content), content)
+            gw.log_request(rid, p, key, status, wait, ran, len(content),
+                           token_counts(content))
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:
@@ -522,11 +524,13 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             raise
 
         sent = 0
+        usage = StreamUsage()
 
         async def relay() -> AsyncIterator[bytes]:
             nonlocal sent
             async for chunk in upstream.aiter_raw():
                 sent += len(chunk)
+                usage.feed(chunk)
                 yield chunk
 
         async def cleanup() -> None:
@@ -535,7 +539,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             finally:
                 ran = time.monotonic() - started
                 await gw.finish(p, ran)
-                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent)
+                usage.end_line()
+                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
 
         return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
                              media_type=upstream.headers.get("content-type",
@@ -547,7 +552,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/v1/models")
         created = int(time.time())
         seen, data = set(), []
         for name, backend in gw.config.offered():
@@ -565,7 +570,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/status")
         backends = [{"name": b.name, "up": b.up,
                      "running": gw.scheduler.slots[b.name].running,
                      "concurrency": gw.scheduler.slots[b.name].concurrency}
@@ -629,8 +634,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 p.share.release()
                 raise
         except ApiError as e:
-            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/jobs")
-            return e.response(rid)
+            return refuse(rid, e, "/v1/jobs", key, p)
         except ClientDisconnect:  # before the whole job had arrived
             gw.log_request(rid, p, key, 499, None, None, 0, path="/v1/jobs")
             return Response(status_code=499)
@@ -650,11 +654,11 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/v1/jobs/{id}")
         job = gw.jobs.get(request.path_params["job_id"])
         if job is None or job.key != key.name:
-            return ApiError(404, "invalid_request_error", "job_not_found",
-                            "No such job.").response(rid)
+            return refuse(rid, ApiError(404, "invalid_request_error", "job_not_found",
+                                        "No such job."), "/v1/jobs/{id}", key)
         return JSONResponse(job.view(), headers={"X-Request-Id": rid})
 
     async def not_found(request: Request, exc) -> Response:

@@ -428,6 +428,19 @@ Setup then:
 | Logs | `state/gateway.log` | `journalctl --user -u homecooked-ai` |
 | Stop | `launchctl bootout gui/$(id -u)/ai.homecooked.gateway` | `systemctl --user disable --now homecooked-ai` |
 
+On macOS nothing trims `state/gateway.log`. It grows by 200 to 300 bytes per
+[logged request](#logs), so about 250 MB per million. When it is too large,
+empty it in place, from the checkout; the gateway can keep running:
+
+```sh
+: > state/gateway.log
+```
+
+Do not move or delete the file instead: the gateway would go on writing to the
+old one until it restarts. `LOG_LEVEL=warning` in `.env`, then `./setup`, stops
+the request lines altogether, including those of refused calls. On Linux the
+journal limits its own size.
+
 On Linux a user service stops when you log out. Setup warns if so; to keep
 the gateway running, run `sudo loginctl enable-linger $USER` once.
 
@@ -482,8 +495,8 @@ tell them apart.
 | `state/keys.json` | no | Caller keys as hashes. Mode 600. |
 | `state/tailscale/` | no | Tailscale node state and the generated `serve.json`. |
 | `state/venv/` | no | [Without Docker](#without-docker): the installed gateway. |
-| `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. |
-| `gateway/uv.lock` | yes | Exact dependency versions for the installs without Docker. |
+| `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. It grows until you [empty it](#without-docker). |
+| `gateway/uv.lock` | yes | Exact dependency versions, for the image and for the installs without Docker. |
 | `secrets/ts-authkey`, `secrets/cf-tunnel-token` | no | Front-door credentials. Mode 600. Passed to containers as Compose secrets, not environment variables. |
 
 ### `.env`
@@ -503,7 +516,7 @@ tell them apart.
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
 | `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
 | `MAX_BODY_MB` | `20` | Largest request body, in MiB. Beyond this: 413. |
-| `MAX_HELD_MB` | `256` | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. Empty or unset: 256, or `MAX_BODY_MB` if that is larger. A value below `MAX_BODY_MB` is an error. See [Limits](#limits). |
+| `MAX_HELD_MB` | empty | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. Empty: 256, or `MAX_BODY_MB` if that is larger. A number below `MAX_BODY_MB` is an error, and the gateway does not start: if your `.env` says `MAX_HELD_MB=256`, empty it before you raise `MAX_BODY_MB` above 256. See [Limits](#limits). |
 | `DEFAULT_RPM` | `0` | Requests per minute for keys without their own `rpm`. `0`: no limit. |
 | `JOB_TTL_SECONDS` | `3600` | How long a finished `/v1/jobs` result is kept. |
 | `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
@@ -515,9 +528,25 @@ tell them apart.
 | `TS_HTTPS_PORT` | `443` | HTTPS port on the tailnet. Funnel allows 443, 8443 or 10000. |
 | `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
 
-After changing `.env`, apply it with `docker compose up -d`. If you change
-`GATEWAY_PORT`, `TS_HTTPS_PORT` or `TS_FUNNEL`, rerun `./setup --no-start` first
-so it regenerates `state/tailscale/serve.json`.
+A comment goes on its own line, or after a value with a space before the `#`
+(`MAX_QUEUE=8 # small machine`). Write `NAME=value` without `export` and
+without spaces round the `=`. Put a value that contains a `$`, or a space and a
+`#`, in single quotes: elsewhere Docker Compose replaces `$NAME`, but setup and
+the gateway [without Docker](#without-docker) do not. Never put a comment after
+an empty value: Docker Compose, and so the gateway and setup, take
+`LOCK_FILE=   # none` to mean the value `# none`.
+
+After changing `.env`, apply it with `docker compose up -d`, or with `./setup`
+if the gateway runs [without Docker](#without-docker) or the front door is
+[this machine's Tailscale](#this-machines-tailscale).
+
+With the `tailscale` container, if you change `GATEWAY_PORT`, `TS_HTTPS_PORT`
+or `TS_FUNNEL`, rerun `./setup --no-start` first so it regenerates
+`state/tailscale/serve.json`. `docker compose up -d` does not restart the
+container when only that file changed; the container watches the file and loads
+it by itself. If the old address or port stays in use, which can happen on
+macOS, where Docker's VM may not pass the change on, run
+`docker compose restart tailscale`.
 
 ### `config.toml`
 
@@ -824,13 +853,24 @@ reading or sending.
 docker compose logs -f gateway
 ```
 
-One line per request, with time, request id, key name, model, backend, status,
-whether it streamed, queue wait, run time, request and response sizes, and
-token counts when the backend reports them:
+One line per request, with time, request id, path, key name, model, backend,
+status, whether it streamed, queue wait, run time, request and response sizes,
+and token counts when the backend reports them:
 
 ```text
-2026-01-01T12:00:05Z info request id=req_5Tg1 key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
+2026-01-01T12:00:05Z info request id=req_5Tg1 path=/v1/chat/completions key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
 ```
+
+These lines cover every call to `/v1/chat/completions` and `/v1/responses`, and
+refused calls to `/v1/models`, `/status` and `/v1/jobs`, so repeated wrong keys
+show up as `status=401` whichever of these they try. A job that is accepted gets
+a `job` line instead, with its id. Successful reads, `/health` and unknown paths
+are not logged.
+
+For a streamed Chat Completions request most backends report token counts only
+if the caller asks, with `"stream_options": {"include_usage": true}`. The
+gateway does not add that, because it would change the stream. A single stream
+event over 1 MiB is relayed but not searched for counts.
 
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
@@ -851,7 +891,7 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 | Cloudflare returns 524 after about two minutes | The job waited or ran too long without sending data. Use `stream: true` or `POST /v1/jobs`. |
 | Cloudflare returns 403 or a login page | The Access service token headers are missing or wrong. |
 | The Tailscale URL does not resolve | Check `docker compose logs tailscale`. MagicDNS and HTTPS certificates must be on; a new name can take a few minutes to resolve. |
-| Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`. |
+| Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`, then, if it stays that way, `docker compose restart tailscale`. |
 | `docker compose up` says port 8642 is in use | Change `GATEWAY_PORT` in `.env` and rerun `./setup --no-start`. |
 | 502 `backend_unavailable` on macOS | `BACKEND_URL` must use `host.docker.internal`, not `127.0.0.1`, for a server on the Mac. Rerun `./setup --force`, or edit `.env`. |
 | macOS: the gateway runs but `127.0.0.1:8642` does not answer | `.env` lacks `COMPOSE_FILE=compose.yaml:compose.macos.yaml`, so host networking is used inside Docker's VM. Add it and run `docker compose up -d`. |

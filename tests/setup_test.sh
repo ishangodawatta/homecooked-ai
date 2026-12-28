@@ -7,7 +7,8 @@
 # are tested on either machine. The tailscale-host cases run the start path
 # with stub docker and tailscale commands (HOMECOOKED_TAILSCALE), and the
 # --no-docker cases with stub uv, systemctl and launchctl and a throwaway
-# HOME, the stub backend standing in for the gateway's /health. Nothing here
+# HOME, the stub backend standing in for the gateway's /health. The results do
+# not depend on whether this machine runs the gateway itself. Nothing here
 # calls a real model server, starts containers or services, or changes this
 # machine's Tailscale.
 
@@ -32,6 +33,21 @@ trap cleanup EXIT
 # A regular file: a here-string on /dev/stdin is a pipe in newer bash, not a file.
 TS_KEY_FILE=$WORK/tskey
 printf 'tskey-test\n' > "$TS_KEY_FILE"
+
+# --- This machine's own services ---------------------------------------------
+
+# Stand-ins for the machine's own commands, as if the gateway and Tailscale
+# were installed and running on it. Cases put their stubs before these on PATH;
+# a call that gets this far is logged, and fails the last check.
+mkdir -p "$WORK/host"
+export HOST_LOG="$WORK/host.log"
+: > "$HOST_LOG"
+for c in launchctl systemctl loginctl tailscale; do
+  # shellcheck disable=SC2016  # expanded when the stand-in runs
+  printf '#!/bin/sh\nprintf "%%s %%s\\n" %s "$*" >> "$HOST_LOG"\n' "$c" > "$WORK/host/$c"
+done
+chmod +x "$WORK/host/"*
+export PATH="$WORK/host:$PATH"
 
 # --- Stub backend -----------------------------------------------------------
 
@@ -121,6 +137,55 @@ sed -i.orig '/^COMPOSE_FILE=/d' "$d/.env" && rm -f "$d/.env.orig"
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --no-start 2>&1)
 check "macOS old .env: warns that COMPOSE_FILE is missing" contains "$OUT" "no COMPOSE_FILE=compose.yaml:compose.macos.yaml"
 
+# 2z. Compose falls back to Docker's older builder where buildx is missing, and
+#     that builder has no RUN --mount.
+check "Dockerfile: builds without BuildKit" sh -c '! grep -Eq "^[^#]*--mount" "$1"' _ "$REPO/gateway/Dockerfile"
+
+# 3a. setup's get_env gives what `docker compose config` (v5.4.0) gives, also
+#     where that is surprising: a comment after an empty value is the value.
+eval "$(sed -n '/^get_env() {/,/^}/p' "$REPO/setup")"
+while IFS='|' read -r written value; do
+  printf 'KEY=%s\n' "$written" > "$WORK/one.env"
+  OUT=$(get_env "$WORK/one.env" KEY)
+  check ".env value as in Compose: KEY=$written" [ "$OUT" = "$value" ]
+done <<'EOF'
+   # only|# only
+# only|# only
+   # one # two|# one
+plain   # note|plain
+has#hash|has#hash
+"a # b" # note|a # b
+'a # b' # note|a # b
+"" # note|
+"a\"b" # note|a"b
+"a\"b # c"|a"b # c
+"a\\" # note|a\
+'a\'b' # note|a'b
+'a\\'|a\\
+'a$HOME'|a$HOME
+EOF
+
+# 3b. Values in a kept .env may be quoted or have a comment after them, as in
+#     Docker Compose; a # inside a value stays.
+sed -i.orig -e 's/^GATEWAY_PORT=.*/GATEWAY_PORT=9123 # not the default/' \
+  -e "s/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT='8443' # Funnel allows it/" \
+  -e 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES="tailscale"/' \
+  -e 's/^TS_HOSTNAME=.*/TS_HOSTNAME=a#b/' "$d/.env" && rm -f "$d/.env.orig"
+OUT=$(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start 2>&1)
+check ".env comments: setup exits 0" [ $? -eq 0 ]
+check ".env comments: comment after GATEWAY_PORT dropped" sh -c 'printf "%s\n" "$1" | grep -qx "Local base URL:  http://127.0.0.1:9123/v1"' _ "$OUT"
+check ".env comments: serve.json has clean ports" grep -q '"Proxy": "http://127.0.0.1:9123"' "$d/state/tailscale/serve.json"
+check ".env comments: quoted TS_HTTPS_PORT" grep -q '"8443"' "$d/state/tailscale/serve.json"
+# The Tailscale container loads serve.json again when it changes, so a rerun
+# with --no-start must put all three settings in it.
+sed -i.orig -e 's/^GATEWAY_PORT=.*/GATEWAY_PORT=9124/' -e 's/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT=10000/' \
+  -e 's/^TS_FUNNEL=.*/TS_FUNNEL=true/' "$d/.env" && rm -f "$d/.env.orig"
+(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start >/dev/null 2>&1)
+check "changed ports and Funnel: --no-start rewrites serve.json" sh -c '
+  grep -q "\"Proxy\": \"http://127.0.0.1:9124\"" "$1" && grep -q "\"10000\": { \"HTTPS\"" "$1" &&
+  grep -q "AllowFunnel.*:10000\": true" "$1" && ! grep -q 8443 "$1"' _ "$d/state/tailscale/serve.json"
+check ".env comments: # inside a value kept" contains "$OUT" "https://a#b."
+
 # 4. macOS with a lock file: warn that Mac processes are not excluded.
 d=$(fresh_copy mac-lock)
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --dry-run \
@@ -152,6 +217,12 @@ cat > "$WORK/bin/docker" <<'EOF'
 # Stub docker: every command succeeds and starts nothing.
 exit 0
 EOF
+# Stub launchctl: the gateway is not installed as a service. Without it, setup
+# would ask this machine's launchd, and refuse to start if the gateway runs.
+cat > "$WORK/bin/launchctl" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
 cat > "$WORK/tailscale" <<'EOF'
 #!/bin/sh
 # Stub tailscale. TS_STUB_CFG: file with the "serve status --json" output.
@@ -172,7 +243,7 @@ case "$1 $2" in
     ;;
 esac
 EOF
-chmod +x "$WORK/bin/docker" "$WORK/tailscale"
+chmod +x "$WORK/bin/"* "$WORK/tailscale"
 export TS_STUB_LOG="$WORK/ts.log" TS_STUB_CFG="$WORK/ts.cfg"
 
 # ts_setup DIR ARGS...: run setup with the stubs, the stub backend standing in
@@ -377,6 +448,13 @@ check "no-docker Linux start: summary names the service and how to stop it" cont
 OUT=$(cd "$d" && PATH="$WORK/nbin:$PATH" sh ./homecooked keys list 2>&1)
 check "no-docker: ./homecooked uses state/venv and --env-file" [ "$OUT" = "gateway --env-file .env keys list" ]
 
+for v in 'native # as a service' '"native"'; do
+  sed -i.orig "s/^RUN_MODE=.*/RUN_MODE=$v/" "$d/.env" && rm -f "$d/.env.orig"
+  OUT=$(cd "$d" && PATH="$WORK/nbin:$PATH" sh ./homecooked keys list 2>&1)
+  check "no-docker: ./homecooked understands RUN_MODE=$v" [ "$OUT" = "gateway --env-file .env keys list" ]
+done
+sed -i.orig "s/^RUN_MODE=.*/RUN_MODE=native/" "$d/.env" && rm -f "$d/.env.orig"
+
 # 18. Something else holds the port (the stub, standing in for the Docker
 #     gateway) and our service is not running: refuse to start.
 OUT=$(NATIVE_ACTIVE=0 native_setup "$d" Linux)
@@ -394,6 +472,11 @@ check "no-docker macOS start: setup exits 0" [ $? -eq 0 ]
 PLIST="$d.home/Library/LaunchAgents/ai.homecooked.gateway.plist"
 check "no-docker macOS start: plist written" [ -f "$PLIST" ]
 check "no-docker macOS start: plist passes the .env" grep -qF "<string>$d/.env</string>" "$PLIST"
+# The README says how to empty this file; keep the two in step.
+check "no-docker macOS start: logs go to the file the README empties" sh -c '
+  grep -qF "<key>StandardOutPath</key><string>$1/state/gateway.log</string>" "$2" &&
+  grep -qF "<key>StandardErrorPath</key><string>$1/state/gateway.log</string>" "$2" &&
+  grep -qxF ": > state/gateway.log" "$1/README.md"' _ "$d" "$PLIST"
 check "no-docker macOS start: agent loaded" called "launchctl bootstrap gui/"
 check "no-docker macOS: no warning about the Docker VM and locks" sh -c '! printf "%s" "$1" | grep -q "does not pass file locks"' _ "$OUT"
 if command -v plutil >/dev/null 2>&1; then
@@ -461,6 +544,9 @@ sys.exit(0 if p and all(x[\"host_ip\"] == \"127.0.0.1\" for x in p) else 1)"' _ 
 else
   printf 'skip compose: docker compose is not available\n'
 fi
+
+OUT=$(cat "$HOST_LOG")
+check "isolation: this machine's own services and Tailscale never called" [ -z "$OUT" ]
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

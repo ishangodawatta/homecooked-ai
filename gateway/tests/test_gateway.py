@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -55,6 +56,107 @@ async def test_streaming_is_relayed(h):
     assert r.headers["content-type"].startswith("text/event-stream")
     assert "data: [DONE]" in r.text
     assert h.gw.scheduler.slots["backend"].running == 0
+
+
+@pytest.mark.parametrize("method, path, logged", [
+    ("GET", "/v1/models", "/v1/models"),
+    ("GET", "/status", "/status"),
+    ("POST", "/v1/jobs", "/v1/jobs"),
+    ("GET", "/v1/jobs/SECRET-IN-PATH", "/v1/jobs/{id}"),
+])
+async def test_calls_with_a_bad_key_are_logged(h, method, path, logged):
+    for headers in ({}, h.auth("hck_SECRET-KEY")):
+        h.log_lines.clear()
+        r = await h.client.request(method, path, json=msg(), headers=headers)
+        assert r.status_code == 401
+        [line] = h.log_lines
+        assert f" request id={r.headers['x-request-id']} path={logged} status=401 " in line
+        assert "key=" not in line and "SECRET" not in line
+
+
+async def test_refused_jobs_are_logged(make):
+    h = await make(max_queue=0)
+    key = h.key()
+    for body, status in ((msg(stream=True), 400), (msg("nope"), 404), (msg(), 503)):
+        h.log_lines.clear()
+        r = await h.client.post("/v1/jobs", json=body, headers=h.auth(key))
+        assert r.status_code == status
+        [line] = h.log_lines
+        assert "path=/v1/jobs key=t" in line and f"status={status}" in line
+        assert "SECRET" not in line and key not in line
+    h.log_lines.clear()
+    r = await h.client.get("/v1/jobs/SECRET-IN-PATH", headers=h.auth(key))
+    assert r.status_code == 404
+    [line] = h.log_lines
+    assert "path=/v1/jobs/{id} key=t status=404" in line and "SECRET" not in line
+
+
+async def test_successful_reads_are_not_logged(h):
+    key = h.key()
+    for path in ("/health", "/v1/models", "/status"):
+        assert (await h.client.get(path, headers=h.auth(key))).status_code == 200
+    r = await h.client.post("/v1/jobs", json=msg(), headers=h.auth(key))
+    await h.client.get(r.headers["location"], headers=h.auth(key))
+    assert [line.split()[2] for line in h.log_lines] == ["job"]
+
+
+def sse(*events, end="\n\n") -> bytes:
+    return "".join(f"data: {e if isinstance(e, str) else json.dumps(e)}{end}"
+                   for e in events).encode()
+
+
+CHAT_USAGE = {"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 180}}
+WORD = {"choices": [{"delta": {"content": 'SECRET-OUTPUT "usage": {'}}], "usage": None}
+RESPONSE_DONE = {"type": "response.completed", "response": {
+    "output": [{"text": "SECRET-OUTPUT"}], "usage": {"input_tokens": 42, "output_tokens": 180}}}
+
+
+@pytest.mark.parametrize("path, stream", [
+    (CHAT, sse(WORD, CHAT_USAGE, "[DONE]")),
+    (CHAT, sse(WORD, CHAT_USAGE, "[DONE]", end="\r\n\r\n")),
+    (CHAT, sse(CHAT_USAGE, WORD)),
+    (CHAT, sse(WORD, CHAT_USAGE).rstrip()),  # ends without a newline
+    ("/v1/responses", b"event: response.completed\n" + sse(RESPONSE_DONE)),
+])
+@pytest.mark.parametrize("size", [1, 7, 10_000])
+async def test_streamed_token_counts_are_logged(h, path, stream, size):
+    h.backend.stream = [stream[i:i + size] for i in range(0, len(stream), size)]
+    r = await h.client.post(path, json=msg(input="x", stream=True), headers=h.auth(h.key()))
+    assert r.content == stream  # relayed byte for byte
+    assert "stream=true" in h.log_lines[-1]
+    assert "tokens_in=42 tokens_out=180" in h.log_lines[-1]
+    assert "SECRET" not in "\n".join(h.log_lines)
+
+
+@pytest.mark.parametrize("stream", [
+    sse(WORD, "[DONE]"),  # the backend reports no counts
+    b'data: {"usage": {broken\n\n',
+    b'data: {"usage": {"prompt_tokens": ' + b"[" * 100_000 + b"\n\n",
+    b'data: {"usage": {"prompt_tokens": "SECRET", "completion_tokens": null}}\n\n',
+    b'data: ["usage", {"usage": {}}]\n\n',
+    b'data: {"usage": {"prompt_tokens": ' + b"9" * 4000 + b', "completion_tokens": -1}}\n\n',
+    b'data: {"usage": {"prompt_tokens": 1000000000001, "completion_tokens": true}}\n\n',
+    b"\xff\xfe not text",
+])
+async def test_streams_without_usable_token_counts_are_relayed(h, stream):
+    h.backend.stream = [stream]
+    r = await h.client.post(CHAT, json=msg(stream=True), headers=h.auth(h.key()))
+    assert r.status_code == 200 and r.content == stream
+    assert "tokens_" not in h.log_lines[-1] and "SECRET" not in h.log_lines[-1]
+
+
+async def test_a_very_long_stream_event_is_relayed_but_not_kept(h):
+    from homecooked_ai.usage import MAX_EVENT, StreamUsage
+    piece = b"x" * (MAX_EVENT // 4)
+    long = [b'data: {"usage": {}, "a": "', *[piece] * 6, b'"}\n\n']
+    h.backend.stream = [*long, sse(CHAT_USAGE)]
+    r = await h.client.post(CHAT, json=msg(stream=True), headers=h.auth(h.key()))
+    assert r.content == b"".join(h.backend.stream)
+    assert "tokens_in=42 tokens_out=180" in h.log_lines[-1]  # reads on after it
+    usage = StreamUsage()
+    for chunk in long[:-1]:
+        usage.feed(chunk)
+        assert usage.held <= MAX_EVENT
 
 
 async def test_models_lists_backend_models_filtered_by_key(h):
@@ -317,6 +419,24 @@ def test_env_file_sets_settings_like_compose(tmp_path, monkeypatch):
     assert s.log_format == "json"  # the file wins, as in Compose
     assert s.max_queue == 7
     assert s.backend_api_key == "a=b$HOME"  # not expanded, split on the first =
+
+
+@pytest.mark.parametrize("written, value", [
+    # What `docker compose config` (v5.4.0) makes of the same lines.
+    ("plain # note", "plain"), ("x  #two", "x"), ("has#hash", "has#hash"),
+    ("#starts", "#starts"), (" # only", "# only"), ("   # only", "# only"), ("tab\t# note", "tab\t# note"),
+    ('"quoted # kept" # note', "quoted # kept"), ("'single # kept' # note", "single # kept"),
+    ('""', ""), ('"" # note', ""),
+    (r'"a\"b" # note', 'a"b'), (r'"a\"b # c"', 'a"b # c'), (r'"a\\" # note', "a\\"),
+    (r"'a\'b' # note", "a'b"), (r"'a\\'", r"a\\"), ("'a$HOME'", "a$HOME"),
+])
+def test_env_file_comments_after_values_are_dropped(tmp_path, monkeypatch, written, value):
+    from homecooked_ai.settings import load_env_file
+    monkeypatch.setenv("BACKEND_API_KEY", "")
+    env = tmp_path / ".env"
+    env.write_text(f"BACKEND_API_KEY={written}\n")
+    load_env_file(str(env))
+    assert os.environ["BACKEND_API_KEY"] == value
 
 
 def test_env_file_rejects_bad_lines(tmp_path):
@@ -708,11 +828,12 @@ async def test_reading_a_refused_body_ends(make, monkeypatch):
     await asyncio.wait_for(endless.task, 1)
     assert endless.status == 429 and len(held) == 1025
 
-    leaver = Caller(h, CHAT, key, msg())
-    send_in_pieces(leaver, h, 3, last=False)
-    leaver.leave()
-    await asyncio.wait_for(leaver.task, 1)
-    assert "status=499" in h.log_lines[-1]
+    for path in (CHAT, "/v1/jobs"):
+        leaver = Caller(h, path, key, msg())
+        send_in_pieces(leaver, h, 3, last=False)
+        leaver.leave()
+        await asyncio.wait_for(leaver.task, 1)
+        assert f"path={path} " in h.log_lines[-1] and "status=499" in h.log_lines[-1]
 
 
 async def test_refused_requests_do_not_use_up_the_rate(h):
@@ -780,6 +901,16 @@ def test_held_limit_must_fit_one_body(monkeypatch):
     monkeypatch.setenv("MAX_HELD_MB", "256")
     with pytest.raises(ValueError, match="MAX_HELD_MB"):
         Settings.from_env()
+
+
+def test_new_install_can_raise_the_body_limit_alone(monkeypatch):
+    """setup copies .env.example to .env, so a number there would be a setting."""
+    from homecooked_ai.settings import Settings, load_env_file
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    load_env_file(str(Path(__file__).parents[2] / ".env.example"))
+    assert Settings.from_env().max_held_mb == 256
+    os.environ["MAX_BODY_MB"] = "300"
+    assert Settings.from_env().max_held_mb == 300
 
 
 class Trickler(Caller):

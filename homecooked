@@ -4,7 +4,8 @@
 # Example: ./homecooked keys add laptop --models gemma3-4b --rpm 30
 set -eu
 cd "$(dirname "$0")"
-if [ -f .env ] && [ "$(sed -n 's/^RUN_MODE=//p' .env | tail -n 1)" = native ]; then
+# The value only: it may be quoted, or have a comment after it.
+if [ -f .env ] && [ "$(sed -n "s/^RUN_MODE=[[:space:]]*[\"']\{0,1\}\([a-z]*\).*/\1/p" .env | tail -n 1)" = native ]; then
   [ -x state/venv/bin/homecooked-ai ] || {
     echo "error: state/venv is missing; run ./setup first" >&2
     exit 1
