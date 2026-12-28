@@ -850,6 +850,11 @@ token counts when the backend reports them:
 2026-01-01T12:00:05Z info request id=req_5Tg1 key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
 ```
 
+For a streamed Chat Completions request most backends report token counts only
+if the caller asks, with `"stream_options": {"include_usage": true}`. The
+gateway does not add that, because it would change the stream. A single stream
+event over 1 MiB is relayed but not searched for counts.
+
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
 

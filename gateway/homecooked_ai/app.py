@@ -25,6 +25,7 @@ from .keys import Key, KeyStore
 from .logs import Log
 from .scheduler import BodyMemory, BodyShare, HostLock, QueueFull, QueueTimeout, Scheduler
 from .settings import Settings
+from .usage import Counts, StreamUsage, token_counts
 
 T = TypeVar("T")
 
@@ -359,14 +360,8 @@ class Gateway:
 
     def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
                     wait: float | None, ran: float | None, bytes_out: int,
-                    content: bytes | None = None, path: str = "") -> None:
-        tokens_in = tokens_out = None
-        if content:
-            with contextlib.suppress(ValueError, AttributeError, TypeError):
-                usage = json.loads(content).get("usage") or {}
-                # Chat Completions names, then the Responses API's.
-                tokens_in = usage.get("prompt_tokens", usage.get("input_tokens"))
-                tokens_out = usage.get("completion_tokens", usage.get("output_tokens"))
+                    tokens: Counts = (None, None), path: str = "") -> None:
+        tokens_in, tokens_out = tokens
         if not path and p:
             path = f"/v1/{p.api}"
         self.log.emit(
@@ -502,7 +497,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 raise
             ran = time.monotonic() - started
             await gw.finish(p, ran)
-            gw.log_request(rid, p, key, status, wait, ran, len(content), content)
+            gw.log_request(rid, p, key, status, wait, ran, len(content),
+                           token_counts(content))
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:
@@ -522,11 +518,13 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             raise
 
         sent = 0
+        usage = StreamUsage()
 
         async def relay() -> AsyncIterator[bytes]:
             nonlocal sent
             async for chunk in upstream.aiter_raw():
                 sent += len(chunk)
+                usage.feed(chunk)
                 yield chunk
 
         async def cleanup() -> None:
@@ -535,7 +533,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             finally:
                 ran = time.monotonic() - started
                 await gw.finish(p, ran)
-                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent)
+                usage.end_line()
+                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
 
         return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
                              media_type=upstream.headers.get("content-type",

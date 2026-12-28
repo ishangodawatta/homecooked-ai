@@ -57,6 +57,63 @@ async def test_streaming_is_relayed(h):
     assert h.gw.scheduler.slots["backend"].running == 0
 
 
+def sse(*events, end="\n\n") -> bytes:
+    return "".join(f"data: {e if isinstance(e, str) else json.dumps(e)}{end}"
+                   for e in events).encode()
+
+
+CHAT_USAGE = {"choices": [], "usage": {"prompt_tokens": 42, "completion_tokens": 180}}
+WORD = {"choices": [{"delta": {"content": 'SECRET-OUTPUT "usage": {'}}], "usage": None}
+RESPONSE_DONE = {"type": "response.completed", "response": {
+    "output": [{"text": "SECRET-OUTPUT"}], "usage": {"input_tokens": 42, "output_tokens": 180}}}
+
+
+@pytest.mark.parametrize("path, stream", [
+    (CHAT, sse(WORD, CHAT_USAGE, "[DONE]")),
+    (CHAT, sse(WORD, CHAT_USAGE, "[DONE]", end="\r\n\r\n")),
+    (CHAT, sse(CHAT_USAGE, WORD)),
+    (CHAT, sse(WORD, CHAT_USAGE).rstrip()),  # ends without a newline
+    ("/v1/responses", b"event: response.completed\n" + sse(RESPONSE_DONE)),
+])
+@pytest.mark.parametrize("size", [1, 7, 10_000])
+async def test_streamed_token_counts_are_logged(h, path, stream, size):
+    h.backend.stream = [stream[i:i + size] for i in range(0, len(stream), size)]
+    r = await h.client.post(path, json=msg(input="x", stream=True), headers=h.auth(h.key()))
+    assert r.content == stream  # relayed byte for byte
+    assert "stream=true" in h.log_lines[-1]
+    assert "tokens_in=42 tokens_out=180" in h.log_lines[-1]
+    assert "SECRET" not in "\n".join(h.log_lines)
+
+
+@pytest.mark.parametrize("stream", [
+    sse(WORD, "[DONE]"),  # the backend reports no counts
+    b'data: {"usage": {broken\n\n',
+    b'data: {"usage": {"prompt_tokens": ' + b"[" * 100_000 + b"\n\n",
+    b'data: {"usage": {"prompt_tokens": "SECRET", "completion_tokens": null}}\n\n',
+    b'data: ["usage", {"usage": {}}]\n\n',
+    b"\xff\xfe not text",
+])
+async def test_streams_without_usable_token_counts_are_relayed(h, stream):
+    h.backend.stream = [stream]
+    r = await h.client.post(CHAT, json=msg(stream=True), headers=h.auth(h.key()))
+    assert r.status_code == 200 and r.content == stream
+    assert "tokens_" not in h.log_lines[-1] and "SECRET" not in h.log_lines[-1]
+
+
+async def test_a_very_long_stream_event_is_relayed_but_not_kept(h):
+    from homecooked_ai.usage import MAX_EVENT, StreamUsage
+    piece = b"x" * (MAX_EVENT // 4)
+    long = [b'data: {"usage": {}, "a": "', *[piece] * 6, b'"}\n\n']
+    h.backend.stream = [*long, sse(CHAT_USAGE)]
+    r = await h.client.post(CHAT, json=msg(stream=True), headers=h.auth(h.key()))
+    assert r.content == b"".join(h.backend.stream)
+    assert "tokens_in=42 tokens_out=180" in h.log_lines[-1]  # reads on after it
+    usage = StreamUsage()
+    for chunk in long[:-1]:
+        usage.feed(chunk)
+        assert usage.held <= MAX_EVENT
+
+
 async def test_models_lists_backend_models_filtered_by_key(h):
     key = h.key(models=["m2"])
     r = await h.client.get("/v1/models", headers=h.auth(key))
