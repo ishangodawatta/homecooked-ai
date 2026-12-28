@@ -144,14 +144,16 @@ ask_secret() {
 # --- .env helpers -----------------------------------------------------------
 
 # get_env FILE KEY: print the value of KEY in FILE, without sourcing it. As in
-# Docker Compose, a quoted value ends at its closing quote, and any other value
-# ends at a space followed by #.
+# Docker Compose, a quoted value ends at its closing quote (not at \" or \'),
+# and any other value ends at a space followed by #.
 get_env() {
   [ -f "$1" ] || return 0
-  sed -n "s/^$2=[[:space:]]*//p" "$1" | tail -n 1 | sed \
-    -e 's/^"\([^"]*\)".*$/\1/' -e t \
-    -e "s/^'\([^']*\)'.*\$/\1/" -e t \
-    -e 's/ #.*$//' -e 's/[[:space:]]*$//'
+  sed -n "s/^$2=[[:space:]]*//p" "$1" | tail -n 1 | sed -E \
+    -e 's/^"(([^"\\]|\\.)*)".*$/\1/' -e 't double' \
+    -e "s/^'(([^'\\\\]|\\\\.)*)'.*\$/\\1/" -e 't single' \
+    -e 's/ #.*$//' -e 's/[[:space:]]*$//' -e b \
+    -e ':double' -e 's/\\(["\\])/\1/g' -e b \
+    -e ':single' -e "s/\\\\'/'/g"
 }
 
 # set_env FILE KEY VALUE: replace or append KEY=VALUE.

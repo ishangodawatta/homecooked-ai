@@ -157,6 +157,12 @@ has#hash|has#hash
 "a # b" # note|a # b
 'a # b' # note|a # b
 "" # note|
+"a\"b" # note|a"b
+"a\"b # c"|a"b # c
+"a\\" # note|a\
+'a\'b' # note|a'b
+'a\\'|a\\
+'a$HOME'|a$HOME
 EOF
 
 # 3b. Values in a kept .env may be quoted or have a comment after them, as in

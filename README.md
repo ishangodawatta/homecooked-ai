@@ -529,9 +529,12 @@ tell them apart.
 | `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
 
 A comment goes on its own line, or after a value with a space before the `#`
-(`MAX_QUEUE=8 # small machine`). Put a value that contains a space and a `#` in
-quotes. Never put a comment after an empty value: Docker Compose, and so the
-gateway and setup, take `LOCK_FILE=   # none` to mean the value `# none`.
+(`MAX_QUEUE=8 # small machine`). Write `NAME=value` without `export` and
+without spaces round the `=`. Put a value that contains a `$`, or a space and a
+`#`, in single quotes: elsewhere Docker Compose replaces `$NAME`, but setup and
+the gateway [without Docker](#without-docker) do not. Never put a comment after
+an empty value: Docker Compose, and so the gateway and setup, take
+`LOCK_FILE=   # none` to mean the value `# none`.
 
 After changing `.env`, apply it with `docker compose up -d`, or with `./setup`
 if the gateway runs [without Docker](#without-docker) or the front door is

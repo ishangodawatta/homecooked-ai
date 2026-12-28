@@ -427,6 +427,8 @@ def test_env_file_sets_settings_like_compose(tmp_path, monkeypatch):
     ("#starts", "#starts"), (" # only", "# only"), ("   # only", "# only"), ("tab\t# note", "tab\t# note"),
     ('"quoted # kept" # note', "quoted # kept"), ("'single # kept' # note", "single # kept"),
     ('""', ""), ('"" # note', ""),
+    (r'"a\"b" # note', 'a"b'), (r'"a\"b # c"', 'a"b # c'), (r'"a\\" # note', "a\\"),
+    (r"'a\'b' # note", "a'b"), (r"'a\\'", r"a\\"), ("'a$HOME'", "a$HOME"),
 ])
 def test_env_file_comments_after_values_are_dropped(tmp_path, monkeypatch, written, value):
     from homecooked_ai.settings import load_env_file

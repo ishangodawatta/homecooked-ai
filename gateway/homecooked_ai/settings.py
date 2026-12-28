@@ -4,6 +4,7 @@ through --env-file when the gateway runs without Docker)."""
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 
@@ -12,10 +13,10 @@ def load_env_file(path: str) -> None:
 
     Follows the parts of Docker Compose's env_file format that .env uses:
     blank lines and lines starting with # are skipped, an optional "export "
-    prefix is dropped, a quoted value ends at its closing quote, and any other
-    value ends at a space followed by #. Values are not expanded. As with
-    Compose, the file wins over variables already set, so the gateway sees the
-    same settings either way.
+    prefix is dropped, a quoted value ends at its closing quote (not at \\" or
+    \\'), and any other value ends at a space followed by #. As with Compose, the
+    file wins over variables already set. Unlike Compose, $NAME and escapes such
+    as \\n are kept as written; in single quotes Compose keeps them too.
     """
     with open(path, encoding="utf-8") as f:
         for number, raw in enumerate(f, 1):
@@ -29,8 +30,10 @@ def load_env_file(path: str) -> None:
             if not sep or not name.replace("_", "").isalnum() or name[0].isdigit():
                 raise ValueError(f"{path}:{number}: expected KEY=VALUE")
             value = value.strip()
-            if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
-                value = value[1:value.index(value[0], 1)]
+            if m := re.match(r'"((?:[^"\\]|\\.)*)"', value):
+                value = re.sub(r'\\(["\\])', r"\1", m[1])
+            elif m := re.match(r"'((?:[^'\\]|\\.)*)'", value):
+                value = m[1].replace("\\'", "'")
             else:
                 value = value.partition(" #")[0].rstrip()
             os.environ[name] = value
