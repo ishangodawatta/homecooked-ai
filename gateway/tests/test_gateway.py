@@ -319,6 +319,22 @@ def test_env_file_sets_settings_like_compose(tmp_path, monkeypatch):
     assert s.backend_api_key == "a=b$HOME"  # not expanded, split on the first =
 
 
+@pytest.mark.parametrize("written, value", [
+    # What `docker compose config` (v5.4.0) makes of the same lines.
+    ("plain # note", "plain"), ("x  #two", "x"), ("has#hash", "has#hash"),
+    ("#starts", "#starts"), (" # only", "# only"), ("   # only", "# only"), ("tab\t# note", "tab\t# note"),
+    ('"quoted # kept" # note', "quoted # kept"), ("'single # kept' # note", "single # kept"),
+    ('""', ""), ('"" # note', ""),
+])
+def test_env_file_comments_after_values_are_dropped(tmp_path, monkeypatch, written, value):
+    from homecooked_ai.settings import load_env_file
+    monkeypatch.setenv("BACKEND_API_KEY", "")
+    env = tmp_path / ".env"
+    env.write_text(f"BACKEND_API_KEY={written}\n")
+    load_env_file(str(env))
+    assert os.environ["BACKEND_API_KEY"] == value
+
+
 def test_env_file_rejects_bad_lines(tmp_path):
     from homecooked_ai.settings import load_env_file
     env = tmp_path / ".env"

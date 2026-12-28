@@ -12,9 +12,10 @@ def load_env_file(path: str) -> None:
 
     Follows the parts of Docker Compose's env_file format that .env uses:
     blank lines and lines starting with # are skipped, an optional "export "
-    prefix is dropped, and one pair of matching quotes around a value is
-    removed. Values are not expanded. As with Compose, the file wins over
-    variables already set, so the gateway sees the same settings either way.
+    prefix is dropped, a quoted value ends at its closing quote, and any other
+    value ends at a space followed by #. Values are not expanded. As with
+    Compose, the file wins over variables already set, so the gateway sees the
+    same settings either way.
     """
     with open(path, encoding="utf-8") as f:
         for number, raw in enumerate(f, 1):
@@ -28,8 +29,10 @@ def load_env_file(path: str) -> None:
             if not sep or not name.replace("_", "").isalnum() or name[0].isdigit():
                 raise ValueError(f"{path}:{number}: expected KEY=VALUE")
             value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
+            if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
+                value = value[1:value.index(value[0], 1)]
+            else:
+                value = value.partition(" #")[0].rstrip()
             os.environ[name] = value
 
 

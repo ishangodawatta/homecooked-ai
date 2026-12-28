@@ -137,6 +137,37 @@ sed -i.orig '/^COMPOSE_FILE=/d' "$d/.env" && rm -f "$d/.env.orig"
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --no-start 2>&1)
 check "macOS old .env: warns that COMPOSE_FILE is missing" contains "$OUT" "no COMPOSE_FILE=compose.yaml:compose.macos.yaml"
 
+# 3a. setup's get_env gives what `docker compose config` (v5.4.0) gives, also
+#     where that is surprising: a comment after an empty value is the value.
+eval "$(sed -n '/^get_env() {/,/^}/p' "$REPO/setup")"
+while IFS='|' read -r written value; do
+  printf 'KEY=%s\n' "$written" > "$WORK/one.env"
+  OUT=$(get_env "$WORK/one.env" KEY)
+  check ".env value as in Compose: KEY=$written" [ "$OUT" = "$value" ]
+done <<'EOF'
+   # only|# only
+# only|# only
+   # one # two|# one
+plain   # note|plain
+has#hash|has#hash
+"a # b" # note|a # b
+'a # b' # note|a # b
+"" # note|
+EOF
+
+# 3b. Values in a kept .env may be quoted or have a comment after them, as in
+#     Docker Compose; a # inside a value stays.
+sed -i.orig -e 's/^GATEWAY_PORT=.*/GATEWAY_PORT=9123 # not the default/' \
+  -e "s/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT='8443' # Funnel allows it/" \
+  -e 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES="tailscale"/' \
+  -e 's/^TS_HOSTNAME=.*/TS_HOSTNAME=a#b/' "$d/.env" && rm -f "$d/.env.orig"
+OUT=$(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start 2>&1)
+check ".env comments: setup exits 0" [ $? -eq 0 ]
+check ".env comments: comment after GATEWAY_PORT dropped" sh -c 'printf "%s\n" "$1" | grep -qx "Local base URL:  http://127.0.0.1:9123/v1"' _ "$OUT"
+check ".env comments: serve.json has clean ports" grep -q '"Proxy": "http://127.0.0.1:9123"' "$d/state/tailscale/serve.json"
+check ".env comments: quoted TS_HTTPS_PORT" grep -q '"8443"' "$d/state/tailscale/serve.json"
+check ".env comments: # inside a value kept" contains "$OUT" "https://a#b."
+
 # 4. macOS with a lock file: warn that Mac processes are not excluded.
 d=$(fresh_copy mac-lock)
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --dry-run \
@@ -398,6 +429,13 @@ check "no-docker Linux start: summary names the service and how to stop it" cont
 # 17. ./homecooked runs the installed command with the .env, not docker.
 OUT=$(cd "$d" && PATH="$WORK/nbin:$PATH" sh ./homecooked keys list 2>&1)
 check "no-docker: ./homecooked uses state/venv and --env-file" [ "$OUT" = "gateway --env-file .env keys list" ]
+
+for v in 'native # as a service' '"native"'; do
+  sed -i.orig "s/^RUN_MODE=.*/RUN_MODE=$v/" "$d/.env" && rm -f "$d/.env.orig"
+  OUT=$(cd "$d" && PATH="$WORK/nbin:$PATH" sh ./homecooked keys list 2>&1)
+  check "no-docker: ./homecooked understands RUN_MODE=$v" [ "$OUT" = "gateway --env-file .env keys list" ]
+done
+sed -i.orig "s/^RUN_MODE=.*/RUN_MODE=native/" "$d/.env" && rm -f "$d/.env.orig"
 
 # 18. Something else holds the port (the stub, standing in for the Docker
 #     gateway) and our service is not running: refuse to start.

@@ -515,6 +515,11 @@ tell them apart.
 | `TS_HTTPS_PORT` | `443` | HTTPS port on the tailnet. Funnel allows 443, 8443 or 10000. |
 | `CF_HOSTNAME` | empty | Public hostname of the Cloudflare tunnel. Used only to print the URL. |
 
+A comment goes on its own line, or after a value with a space before the `#`
+(`MAX_QUEUE=8 # small machine`). Put a value that contains a space and a `#` in
+quotes. Never put a comment after an empty value: Docker Compose, and so the
+gateway and setup, take `LOCK_FILE=   # none` to mean the value `# none`.
+
 After changing `.env`, apply it with `docker compose up -d`. If you change
 `GATEWAY_PORT`, `TS_HTTPS_PORT` or `TS_FUNNEL`, rerun `./setup --no-start` first
 so it regenerates `state/tailscale/serve.json`.
