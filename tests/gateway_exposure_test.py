@@ -7,7 +7,9 @@ Starts a temporary gateway container and a stub model server, then sends:
   2. 200 connections that send half a request and stop, held for 60 s;
   3. calls with a key limited to one model and 10 requests a minute;
   4. 40 calls at once with a valid key and 20 MiB bodies. Memory is judged once
-     each is running, queued or refused.
+     each is running, queued or refused;
+  5. 32 uploads with a valid key that stop after 8 MiB each, which together fill
+     MAX_HELD_MB. They must not keep other callers out for ever.
 /health must answer within 1 s throughout.
 
 Memory is the resident memory of the gateway process (VmRSS, VmHWM).
@@ -25,6 +27,9 @@ from gateway_rig import (HOST, MIB, MODEL, OTHER_MODEL, CannotRun, Gateway, Heal
 BODY = 20 * MIB  # the default MAX_BODY_MB, exactly
 MAX_QUEUE = 32
 UPLOADS = 40
+MAX_HELD = 256 * MIB  # the default MAX_HELD_MB
+STALLED = 32
+IDLE_LIMIT = 30  # seconds: UPLOAD_IDLE_SECONDS in the gateway
 
 
 async def no_key(gw: Gateway, report: Report) -> None:
@@ -159,14 +164,65 @@ async def large_bodies(gw: Gateway, stub: Stub, report: Report) -> None:
         print(f"FINDING large bodies: {dropped} callers saw a dropped connection, not an answer")
 
 
+async def stalled_uploads(gw: Gateway, report: Report) -> None:
+    """Each declares 20 MiB and stops after its part of MAX_HELD_MB. They start
+    together, as the gateway wants room for all that a new upload declares."""
+    part = MAX_HELD // STALLED
+    head = request_head("POST", "/v1/chat/completions", gw.keys["main"], BODY)
+    piece = b"x" * 65536
+
+    async def normal() -> tuple[int, str | None]:
+        status, _, answer = await call(gw.port, gw.keys["main"], chat_body(), timeout=10)
+        return status, error_code(answer)
+
+    async def send(writer: asyncio.StreamWriter, size: int) -> None:
+        for _ in range(size // len(piece)):
+            writer.write(piece)
+            await writer.drain()
+
+    async def answer(reader: asyncio.StreamReader) -> object:
+        try:
+            line = await asyncio.wait_for(reader.readuntil(b"\r\n"), 10)
+            return int(line.split()[1])
+        except (OSError, EOFError, asyncio.TimeoutError) as e:
+            return type(e).__name__
+
+    streams = []
+    with HealthProber(gw.port) as prober:
+        try:
+            for _ in range(STALLED):
+                streams.append(await asyncio.open_connection(HOST, gw.port))
+                streams[-1][1].write(head + piece)
+            await asyncio.sleep(1)  # all are accepted before any holds much
+            await asyncio.gather(*(send(writer, part - len(piece)) for _, writer in streams))
+            sent = time.monotonic()
+            while (during := await normal()) != (503, "queue_full"):
+                if time.monotonic() - sent > IDLE_LIMIT / 2:
+                    raise CannotRun("stalled uploads: they never filled MAX_HELD_MB, so the "
+                                    f"case was not tested; a normal request got {during}")
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(sent + IDLE_LIMIT + 5 - time.monotonic())
+            after = await normal()
+            got = Counter(await asyncio.gather(*(answer(reader) for reader, _ in streams)))
+        finally:
+            for _, writer in streams:
+                writer.close()
+    report.check(after == (200, None),
+                 "stalled uploads: a normal request succeeds 5 s after the idle limit", after)
+    report.check(got == {408: STALLED}, "stalled uploads: each is told 408", dict(got))
+    prober.report(report, "stalled uploads")
+
+
 async def main(gw: Gateway, report: Report) -> None:
     async with Stub(gw.stub_port) as stub:
         await no_key(gw, report)  # first, while the peak is still the start-up peak
         await half_sent(gw, report)
         await limited_key(gw, report)
         await large_bodies(gw, stub, report)
+        if gw.state()["Running"]:
+            await stalled_uploads(gw, report)
 
 
 if __name__ == "__main__":
     run(main, __doc__, MAX_CONCURRENCY=1, MAX_QUEUE=MAX_QUEUE, MAX_BODY_MB=20,
-        MAX_WAIT_SECONDS=300)
+        MAX_HELD_MB=MAX_HELD // MIB, MAX_WAIT_SECONDS=300)
