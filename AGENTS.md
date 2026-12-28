@@ -83,6 +83,8 @@ built to match it. This file adds only what the README does not say.
   `homecooked-ai-gateway:local` image built from the same checkout, and use
   their own container, port, keys and lock file with a stub backend. Never
   point them at a running gateway or a lock file in use.
+- `tests/gateway_image_test.py` builds the image under a temporary name and
+  checks that it holds the versions in `gateway/uv.lock` (needs the internet).
 - Cover the error table in the README: each status and `code` has a test.
 
 ## Repository rules

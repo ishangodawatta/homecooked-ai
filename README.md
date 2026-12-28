@@ -496,7 +496,7 @@ tell them apart.
 | `state/tailscale/` | no | Tailscale node state and the generated `serve.json`. |
 | `state/venv/` | no | [Without Docker](#without-docker): the installed gateway. |
 | `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. It grows until you [empty it](#without-docker). |
-| `gateway/uv.lock` | yes | Exact dependency versions for the installs without Docker. |
+| `gateway/uv.lock` | yes | Exact dependency versions, for the image and for the installs without Docker. |
 | `secrets/ts-authkey`, `secrets/cf-tunnel-token` | no | Front-door credentials. Mode 600. Passed to containers as Compose secrets, not environment variables. |
 
 ### `.env`
