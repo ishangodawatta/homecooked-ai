@@ -31,8 +31,13 @@ class Slots:
     def waiting(self) -> int:
         return sum(1 for *_, fut in self._heap if not fut.done())
 
+    @property
+    def busy(self) -> bool:
+        """Whether a new job would have to wait."""
+        return self.running >= self.concurrency or self.waiting > 0
+
     async def acquire(self, priority: int, timeout: float) -> None:
-        if self.running < self.concurrency and not self.waiting:
+        if not self.busy:
             self.running += 1
             return
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -71,11 +76,15 @@ class Scheduler:
     def waiting(self) -> int:
         return sum(s.waiting for s in self.slots.values())
 
+    @property
+    def full(self) -> bool:
+        """Whether a new job would be refused, whichever backend it is for."""
+        return self.waiting >= self.max_queue and all(s.busy for s in self.slots.values())
+
     async def acquire(self, backend: str, priority: int, timeout: float) -> None:
         slots = self.slots[backend]
-        if slots.running >= slots.concurrency or slots.waiting:
-            if self.waiting >= self.max_queue:
-                raise QueueFull
+        if slots.busy and self.waiting >= self.max_queue:
+            raise QueueFull
         await slots.acquire(priority, timeout)
 
     def release(self, backend: str, run_seconds: float | None = None) -> None:
@@ -86,6 +95,32 @@ class Scheduler:
     def retry_after(self) -> int:
         avg = sum(self.run_times) / len(self.run_times) if self.run_times else 5.0
         return max(1, int(avg * (self.waiting + 1)))
+
+
+class BodyMemory:
+    """Counts the bytes of request bodies held, against one limit for them all."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.held = 0
+
+    def room_for(self, size: int) -> bool:
+        return self.held + size <= self.limit
+
+
+class BodyShare:
+    """The part of a BodyMemory that one request holds, until release()."""
+
+    def __init__(self, memory: BodyMemory):
+        self._memory = memory
+        self.size = 0
+
+    def resize(self, size: int) -> None:
+        self._memory.held += size - self.size
+        self.size = size
+
+    def release(self) -> None:
+        self.resize(0)
 
 
 class HostLock:

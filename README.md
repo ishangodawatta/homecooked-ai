@@ -503,6 +503,7 @@ tell them apart.
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
 | `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
 | `MAX_BODY_MB` | `20` | Largest request body, in MiB. Beyond this: 413. |
+| `MAX_HELD_MB` | `256` | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. Empty or unset: 256, or `MAX_BODY_MB` if that is larger. A value below `MAX_BODY_MB` is an error. See [Limits](#limits). |
 | `DEFAULT_RPM` | `0` | Requests per minute for keys without their own `rpm`. `0`: no limit. |
 | `JOB_TTL_SECONDS` | `3600` | How long a finished `/v1/jobs` result is kept. |
 | `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
@@ -650,7 +651,8 @@ Response `202 Accepted`, with `Location: /v1/jobs/{id}`:
 {"id": "job_8fK2...", "object": "job", "status": "queued", "created": 1767225600, "model": "gemma3:4b"}
 ```
 
-The job counts towards `MAX_QUEUE` and `MAX_WAIT_SECONDS` like any other.
+The job counts towards `MAX_QUEUE` and `MAX_WAIT_SECONDS` like any other. Once
+accepted it runs whether or not the caller stays connected.
 
 ### `GET /v1/jobs/{id}`
 
@@ -722,10 +724,11 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 404 | `invalid_request_error` | `model_not_found` | No backend offers this model. | no |
 | 404 | `invalid_request_error` | `job_not_found` | Unknown, expired or another key's job. | no |
 | 404 | `invalid_request_error` | `not_found` | Unknown path. | no |
-| 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`. | no |
+| 408 | `invalid_request_error` | `upload_timeout` | The request body stopped arriving for 30 seconds, or took more than 5 minutes. | no |
+| 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`, or than `MAX_HELD_MB` once encoded for the model server. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
-| 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting. | yes |
+| 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
 | 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
 | 504 | `server_error` | `backend_timeout` | The backend took longer than `BACKEND_TIMEOUT_SECONDS`. | no |
 
@@ -774,12 +777,41 @@ shares one lock.
 |---|---|---|
 | Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
 | Request body size | `MAX_BODY_MB` | 413 |
+| Time for the request body to arrive | fixed: 5 minutes, and 30 seconds without any of it | 408 `upload_timeout` |
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
+| Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
 | Time running | `BACKEND_TIMEOUT_SECONDS` | 504 |
 | Jobs running per backend | `concurrency`, `MAX_CONCURRENCY` | the queue |
 
 Rate limits count requests over a sliding 60-second window, kept in memory.
+
+A key over its rate is refused without keeping its body, and so is any request
+while the queue is full and every backend is busy. `MAX_HELD_MB` limits the
+bodies of requests that are still arriving, waiting or running, so many large
+uploads at once cannot use up the machine's memory. In all three cases the
+gateway reads the rest of the body and drops it before it answers, so that the
+caller can read the 429 or 503. It gives up after 30 seconds or `MAX_BODY_MB`,
+and a caller still sending then may see a reset connection.
+
+A body counts at the size it is sent to the model server, once it has all
+arrived. That can be several times what the caller sent, as text outside ASCII
+becomes `\u` escapes and numbers such as `9E15` are written out. If the larger
+size does not fit at that moment, the caller gets the same 503. If it is over
+`MAX_HELD_MB` by itself, it can never fit and the caller gets 413. This
+cannot happen with the defaults, only when `MAX_HELD_MB` is set close to
+`MAX_BODY_MB`.
+
+A body that is still arriving counts towards `MAX_HELD_MB`, so a caller that
+stalls, such as a laptop that goes to sleep, must not hold its part for ever.
+After 30 seconds without data, or 5 minutes in all, the gateway drops the body,
+answers 408 and closes the connection. A 20 MiB body needs about 0.6 Mbit/s to
+arrive in time.
+
+With large bodies, `MAX_HELD_MB` is reached before `MAX_QUEUE`: with the
+defaults, 12 jobs of 20 MiB fit. The gateway uses more memory than
+`MAX_HELD_MB`: its own, about 40 MiB, and working copies of the bodies it is
+reading or sending.
 
 ## Logs
 
@@ -794,6 +826,9 @@ token counts when the backend reports them:
 ```text
 2026-01-01T12:00:05Z info request id=req_5Tg1 key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
 ```
+
+`status=499` means that the caller disconnected before the gateway answered; no
+caller receives it.
 
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.

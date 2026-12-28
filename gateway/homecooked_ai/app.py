@@ -8,7 +8,9 @@ import json
 import secrets
 import time
 from collections import defaultdict, deque
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from typing import TypeVar
 
 import httpx
 from starlette.applications import Starlette
@@ -21,8 +23,17 @@ from starlette.routing import Route
 from .config import Config, Resolved
 from .keys import Key, KeyStore
 from .logs import Log
-from .scheduler import HostLock, QueueFull, QueueTimeout, Scheduler
+from .scheduler import BodyMemory, BodyShare, HostLock, QueueFull, QueueTimeout, Scheduler
 from .settings import Settings
+
+T = TypeVar("T")
+
+# Longest an upload may pause, and longest it may take in all. Until it ends it
+# holds memory that other callers then cannot have.
+UPLOAD_IDLE_SECONDS = 30
+UPLOAD_SECONDS = 300
+# Longest the gateway goes on reading the body of a request it has refused.
+DISCARD_SECONDS = 30
 
 
 class ApiError(Exception):
@@ -40,6 +51,8 @@ class ApiError(Exception):
         headers = {"X-Request-Id": request_id}
         if self.retry_after is not None:
             headers["Retry-After"] = str(self.retry_after)
+        if self.status == 408:  # the rest of the body is still to come
+            headers["Connection"] = "close"
         return JSONResponse(self.body(), status_code=self.status, headers=headers)
 
 
@@ -78,7 +91,8 @@ class Prepared:
     key: Key
     model: str
     resolved: Resolved
-    body: dict
+    body: bytes  # as sent to the backend; much smaller than parsed JSON can be
+    share: BodyShare
     bytes_in: int
     stream: bool
     api: str = CHAT
@@ -93,6 +107,7 @@ class Gateway:
     client: httpx.AsyncClient
     scheduler: Scheduler = field(init=False)
     lock: HostLock = field(init=False)
+    memory: BodyMemory = field(init=False)
     hits: dict[str, deque] = field(default_factory=lambda: defaultdict(deque))
     jobs: dict[str, Job] = field(default_factory=dict)
 
@@ -101,6 +116,7 @@ class Gateway:
         for b in self.config.backends.values():
             self.scheduler.add_backend(b.name, b.concurrency)
         self.lock = HostLock(self.settings.lock_file)
+        self.memory = BodyMemory(self.settings.max_held_mb * 1024 * 1024)
 
     # --- Checks --------------------------------------------------------------
 
@@ -113,7 +129,8 @@ class Gateway:
                            "Missing or invalid API key.")
         return key
 
-    def rate_limit(self, key: Key) -> None:
+    def rate_limit(self, key: Key, count: bool = True) -> None:
+        """Refuse a key over its limit. With count=False, only check."""
         rpm = self.settings.default_rpm if key.rpm is None else key.rpm
         if rpm <= 0:
             return
@@ -125,45 +142,112 @@ class Gateway:
             wait = int(60 - (now - window[0])) + 1
             raise ApiError(429, "rate_limit_error", "rate_limit_exceeded",
                            "Rate limit for this key reached.", retry_after=wait)
-        window.append(now)
+        if count:
+            window.append(now)
 
-    async def read_body(self, request: Request) -> bytes:
+    def queue_full(self, message: str = "The queue is full.") -> ApiError:
+        return ApiError(503, "server_error", "queue_full", message,
+                        retry_after=self.scheduler.retry_after())
+
+    def check_room(self, size: int) -> None:
+        if not self.memory.room_for(size):
+            raise self.queue_full("The requests already here hold too much data.")
+
+    async def read_body(self, request: Request, stream: AsyncIterator[bytes],
+                        share: BodyShare) -> bytes:
         limit = self.settings.max_body_mb * 1024 * 1024
         declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > limit:
-            raise ApiError(413, "invalid_request_error", "request_too_large",
-                           f"Request body is larger than {self.settings.max_body_mb} MiB.")
-        chunks, size = [], 0
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > limit:
+        if declared and declared.isdigit():
+            if int(declared) > limit:
                 raise ApiError(413, "invalid_request_error", "request_too_large",
                                f"Request body is larger than {self.settings.max_body_mb} MiB.")
-            chunks.append(chunk)
-        return b"".join(chunks)
+            self.check_room(int(declared))
+        chunks, size = [], 0
+        now = asyncio.get_running_loop().time
+        end = now() + UPLOAD_SECONDS
+        try:
+            async with asyncio.timeout_at(min(end, now() + UPLOAD_IDLE_SECONDS)) as patience:
+                async for chunk in stream:
+                    size += len(chunk)
+                    if size > limit:
+                        raise ApiError(
+                            413, "invalid_request_error", "request_too_large",
+                            f"Request body is larger than {self.settings.max_body_mb} MiB.")
+                    # Only what has arrived counts, not what the caller declared.
+                    self.check_room(len(chunk))
+                    share.resize(size)
+                    chunks.append(chunk)
+                    patience.reschedule(min(end, now() + UPLOAD_IDLE_SECONDS))
+            return b"".join(chunks)
+        except TimeoutError:
+            raise ApiError(408, "invalid_request_error", "upload_timeout",
+                           "The request body took too long to arrive.") from None
+        finally:
+            chunks.clear()  # an exception's traceback would keep them alive
 
-    async def prepare(self, request: Request, key: Key, api: str = CHAT) -> Prepared:
-        raw = await self.read_body(request)
+    async def discard(self, stream: AsyncIterator[bytes]) -> None:
+        """Read the rest of a refused body and keep none of it. If the answer
+        came while the caller was still sending, the connection could be reset
+        and the caller would never see why it was refused."""
+        left = self.settings.max_body_mb * 1024 * 1024
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(DISCARD_SECONDS):
+                async for chunk in stream:
+                    left -= len(chunk)
+                    if left < 0:
+                        return
+
+    @staticmethod
+    def parse(raw: bytes) -> dict:
         try:
             body = json.loads(raw)
         except ValueError:
             raise _bad("Request body is not valid JSON.") from None
         if not isinstance(body, dict):
             raise _bad("Request body must be a JSON object.")
-        model = body.get("model")
-        if not isinstance(model, str) or not model:
+        if not isinstance(body.get("model"), str) or not body["model"]:
             raise _bad("'model' is required.", "model")
+        return body
+
+    async def prepare(self, request: Request, key: Key, api: str = CHAT) -> Prepared:
+        """Read and check a request. The result holds its share of the body
+        memory until admit() fails or finish() is called."""
+        share = BodyShare(self.memory)
+        stream = request.stream()
+        try:
+            try:
+                # Refuse what is sure to be refused later before keeping its body.
+                self.rate_limit(key, count=False)
+                if self.scheduler.full:
+                    raise self.queue_full()
+                raw = await self.read_body(request, stream, share)
+            except ApiError as e:
+                share.release()
+                if e.status not in (408, 413):  # too slow, or of any size
+                    await self.discard(stream)
+                raise
+            return await self.prepare_body(raw, key, api, share)
+        except BaseException:
+            share.release()
+            raise
+
+    async def prepare_body(self, raw: bytes, key: Key, api: str, share: BodyShare) -> Prepared:
+        body = self.parse(raw)
+        model = body["model"]
         resolved = self.config.resolve(model)
         if resolved is None and len(self.config.configured) < len(self.config.backends):
+            # Parsed JSON can be many times larger than its text, so never keep
+            # it across an await: then only one request's exists at a time.
+            del body
             await self.poll_backends()  # a backend may have started or gained a model
             resolved = self.config.resolve(model)
+            body = self.parse(raw)
         if resolved is None:
             raise ApiError(404, "invalid_request_error", "model_not_found",
                            f"Model '{model}' is not offered here.", "model")
         if not key.allows(model):
             raise ApiError(403, "permission_error", "model_not_allowed",
                            f"Model '{model}' is not allowed for this key.", "model")
-        self.rate_limit(key)
         body["model"] = resolved.backend_model
         recipe = resolved.recipe
         if recipe and api == RESPONSES:
@@ -186,20 +270,35 @@ class Gateway:
             if recipe.schema is not None:
                 body["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": recipe.name, "schema": recipe.schema, "strict": True}}
-        return Prepared(key, model, resolved, body, len(raw), bool(body.get("stream")), api)
+        out = json.dumps(body).encode()
+        # Encoding can make it several times larger: 2 bytes of UTF-8 become 6.
+        if len(out) > self.memory.limit:  # no use in trying again
+            raise ApiError(413, "invalid_request_error", "request_too_large",
+                           "Request body is larger than the gateway can hold once encoded.")
+        self.check_room(len(out) - share.size)
+        self.rate_limit(key)
+        share.resize(len(out))
+        return Prepared(key, model, resolved, out, share, len(raw), bool(body.get("stream")), api)
 
     # --- Running a job -------------------------------------------------------
 
     async def admit(self, p: Prepared) -> float:
-        """Wait for a slot and the host lock. Returns the time waited, in seconds."""
+        """Wait for a slot and the host lock. Returns the time waited, in seconds.
+        If this fails there is nothing to finish(): the request is discarded."""
+        try:
+            return await self.take_turn(p)
+        except BaseException:
+            p.share.release()
+            raise
+
+    async def take_turn(self, p: Prepared) -> float:
         start = time.monotonic()
         deadline = start + self.settings.max_wait
         backend = p.resolved.backend.name
         try:
             await self.scheduler.acquire(backend, p.key.priority, self.settings.max_wait)
         except QueueFull:
-            raise ApiError(503, "server_error", "queue_full", "The queue is full.",
-                           retry_after=self.scheduler.retry_after()) from None
+            raise self.queue_full() from None
         except QueueTimeout:
             raise ApiError(503, "server_error", "queue_timeout",
                            "The request waited too long for its turn.",
@@ -218,6 +317,7 @@ class Gateway:
     async def finish(self, p: Prepared, ran: float | None) -> None:
         await self.lock.release()
         self.scheduler.release(p.resolved.backend.name, ran)
+        p.share.release()
 
     def backend_request(self, p: Prepared) -> httpx.Request:
         backend = p.resolved.backend
@@ -226,7 +326,7 @@ class Gateway:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
             "POST", f"{backend.url}/{p.api}", headers=headers,
-            content=json.dumps(p.body).encode(),
+            content=p.body,
             timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
 
     async def send(self, p: Prepared) -> httpx.Response:
@@ -303,6 +403,63 @@ def _rid() -> str:
     return "req_" + secrets.token_urlsafe(9)
 
 
+async def _disconnected(request: Request) -> None:
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def while_connected(request: Request, work: Coroutine[None, None, T],
+                          undo: Callable[[T], Awaitable[None]] | None = None) -> T:
+    """Run `work`, cancelling it with ClientDisconnect if the caller leaves.
+
+    For use once the request body has been read. Work that finishes in spite of
+    being cancelled is returned as usual, so that a slot it took is not lost.
+    If this call is itself cancelled it cannot return anything, so it passes
+    the result of finished work to `undo`.
+    """
+    task = asyncio.create_task(work)
+    watcher = asyncio.create_task(_disconnected(request))
+    cancelled = None
+    try:
+        await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError as e:
+        cancelled = e
+    watcher.cancel()
+    while not task.done():  # again if need be: a wait can swallow one cancellation
+        task.cancel()
+        try:
+            await asyncio.wait({task}, timeout=1)
+        except asyncio.CancelledError as e:  # do not leave the work running
+            cancelled = e
+    if cancelled:
+        if undo and not task.cancelled() and task.exception() is None:
+            await undo(task.result())
+        raise cancelled
+    if task.cancelled():
+        raise ClientDisconnect
+    return task.result()
+
+
+class RelayResponse(StreamingResponse):
+    """A StreamingResponse that awaits `cleanup` once when it ends, however it ends.
+
+    A `finally` inside the streamed generator is not enough: if the caller
+    leaves before the first chunk is asked for, the generator never starts, and
+    then its `finally` never runs.
+    """
+
+    def __init__(self, content: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[None]],
+                 **kwargs):
+        super().__init__(content, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.cleanup()
+
+
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def chat(request: Request) -> Response:
@@ -317,23 +474,29 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
             p = await gw.prepare(request, key, api)
-            wait = await gw.admit(p)
+            wait = await while_connected(request, gw.admit(p),
+                                         undo=lambda _: gw.finish(p, None))
         except ApiError as e:
             gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
             return e.response(rid)
         except ClientDisconnect:
+            gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{api}")
             return Response(status_code=499)
         headers = {"X-Request-Id": rid, "X-Queue-Wait-Ms": str(int(wait * 1000))}
         started = time.monotonic()
         if not p.stream:
             try:
-                status, content, ctype = await gw.run_buffered(p)
+                status, content, ctype = await while_connected(request, gw.run_buffered(p))
             except ApiError as e:
                 await gw.finish(p, None)
                 gw.log_request(rid, p, key, e.status, wait, time.monotonic() - started, 0)
                 resp = e.response(rid)
                 resp.headers["X-Queue-Wait-Ms"] = headers["X-Queue-Wait-Ms"]
                 return resp
+            except ClientDisconnect:
+                await gw.finish(p, None)
+                gw.log_request(rid, p, key, 499, wait, time.monotonic() - started, 0)
+                return Response(status_code=499)
             except BaseException:
                 await gw.finish(p, None)
                 raise
@@ -343,31 +506,41 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:
-            upstream = await gw.send(p)
+            # Until the backend answers; RelayResponse watches from then on.
+            upstream = await while_connected(request, gw.send(p),
+                                             undo=lambda answer: answer.aclose())
         except ApiError as e:
             await gw.finish(p, None)
             gw.log_request(rid, p, key, e.status, wait, None, 0)
             return e.response(rid)
+        except ClientDisconnect:
+            await gw.finish(p, None)
+            gw.log_request(rid, p, key, 499, wait, None, 0)
+            return Response(status_code=499)
         except BaseException:
             await gw.finish(p, None)
             raise
 
-        async def relay():
-            sent = 0
+        sent = 0
+
+        async def relay() -> AsyncIterator[bytes]:
+            nonlocal sent
+            async for chunk in upstream.aiter_raw():
+                sent += len(chunk)
+                yield chunk
+
+        async def cleanup() -> None:
             try:
-                async for chunk in upstream.aiter_raw():
-                    sent += len(chunk)
-                    yield chunk
-            finally:
                 await upstream.aclose()
+            finally:
                 ran = time.monotonic() - started
                 await gw.finish(p, ran)
                 gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent)
 
-        return StreamingResponse(relay(), status_code=upstream.status_code,
-                                 media_type=upstream.headers.get("content-type",
-                                                                 "text/event-stream"),
-                                 headers=headers)
+        return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
+                             media_type=upstream.headers.get("content-type",
+                                                             "text/event-stream"),
+                             headers=headers)
 
     async def models(request: Request) -> Response:
         rid = _rid()
@@ -442,17 +615,25 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def submit_job(request: Request) -> Response:
         rid = _rid()
+        key = p = None
         expire_jobs()
         try:
             key = gw.authenticate(request)
             p = await gw.prepare(request, key)
-            if p.stream:
-                raise _bad("'stream' must be false for /v1/jobs.", "stream")
-            if gw.scheduler.waiting >= gw.settings.max_queue:
-                raise ApiError(503, "server_error", "queue_full", "The queue is full.",
-                               retry_after=gw.scheduler.retry_after())
+            try:
+                if p.stream:
+                    raise _bad("'stream' must be false for /v1/jobs.", "stream")
+                if gw.scheduler.waiting >= gw.settings.max_queue:
+                    raise gw.queue_full()
+            except ApiError:
+                p.share.release()
+                raise
         except ApiError as e:
+            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/jobs")
             return e.response(rid)
+        except ClientDisconnect:  # before the whole job had arrived
+            gw.log_request(rid, p, key, 499, None, None, 0, path="/v1/jobs")
+            return Response(status_code=499)
         job = Job("job_" + secrets.token_urlsafe(12), key.name, p.model, int(time.time()))
         gw.jobs[job.id] = job
         job.task = asyncio.create_task(run_job(job, p))

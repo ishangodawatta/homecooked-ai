@@ -2,9 +2,11 @@ import asyncio
 import fcntl
 import json
 import os
+import sys
 
 import pytest
 
+from conftest import Caller, until
 from homecooked_ai.keys import KeyStore, hash_key
 
 CHAT = "/v1/chat/completions"
@@ -468,3 +470,434 @@ def test_cli_reports_a_bad_setting(monkeypatch, capsys):
     monkeypatch.setenv("CORS_ORIGINS", "*")
     assert main(["keys", "list"]) == 1
     assert "bad setting" in capsys.readouterr().err
+
+
+# --- Callers that disconnect ------------------------------------------------
+
+PATHS = [CHAT, "/v1/responses"]
+
+
+def slot(h):
+    return h.gw.scheduler.slots["backend"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("path", PATHS)
+async def test_caller_that_leaves_the_queue_loses_its_place(h, path, stream):
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, tag="first"))
+    await until(lambda: h.backend.running == 1)
+    leaver = Caller(h, path, key, msg(input="x", stream=stream, tag="leaver"))
+    await until(lambda: slot(h).waiting == 1)
+    behind = Caller(h, CHAT, key, msg(tag="behind"))
+    await until(lambda: slot(h).waiting == 2)
+    leaver.leave()
+    await until(lambda: slot(h).waiting == 1)
+    await asyncio.wait_for(leaver.task, 1)
+    assert h.backend.running == 1  # it left before the first job finished
+    await asyncio.wait_for(asyncio.gather(first.task, behind.task), 2)
+    assert (first.status, behind.status) == (200, 200)
+    assert [b["tag"] for b in h.backend.received] == ["first", "behind"]
+    assert slot(h).running == 0
+    assert any(f"path={path}" in line and "status=499" in line for line in h.log_lines)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_caller_that_leaves_while_waiting_for_the_lock(make, tmp_path, stream):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        leaver = Caller(h, CHAT, h.key(), msg(stream=stream))
+        await until(lambda: slot(h).running == 1)
+        leaver.leave()
+        await asyncio.wait_for(leaver.task, 1)
+        assert slot(h).running == 0
+    finally:
+        os.close(fd)
+    await asyncio.sleep(0.4)  # longer than the gateway's 0.25 s between tries
+    assert h.backend.received == []
+    assert not h.gw.lock.held_elsewhere() and h.gw.lock._holders == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_caller_that_leaves_while_running_frees_the_slot(make, tmp_path, stream):
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    key = h.key()
+    leaver = Caller(h, CHAT, key, msg(delay=30, stream=stream))
+    await until(lambda: h.backend.running == 1)
+    leaver.leave()
+    await until(lambda: h.backend.running == 0)  # the backend request is closed
+    await asyncio.wait_for(leaver.task, 1)
+    assert slot(h).running == 0 and h.gw.lock._holders == 0
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.status_code == 200
+    assert "SECRET-PROMPT" not in "\n".join(h.log_lines)
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("stall", ["http.response.start", "http.response.body"])
+async def test_stream_is_cleaned_up_once_if_the_caller_has_already_left(
+        make, tmp_path, monkeypatch, path, stall):
+    """The caller leaves just as the backend answers, so the disconnection is
+    already pending when the streaming response starts. Stalled at its start,
+    the response is cancelled before the first chunk is asked for."""
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    key = h.key()
+    send, answers = h.gw.send, []
+
+    async def send_then_leave(p):
+        answers.append(await send(p))
+        leaver.leave()
+        return answers[-1]
+
+    monkeypatch.setattr(h.gw, "send", send_then_leave)
+    leaver = Caller(h, path, key, msg(input="x", stream=True), stall=stall)
+    await asyncio.wait_for(leaver.task, 2)
+    assert leaver.status == 200  # the response had started: this is the case meant
+    # Exactly zero: a second clean-up would take them below it.
+    assert slot(h).running == 0 and h.gw.lock._holders == 0
+    assert not h.gw.lock.held_elsewhere()
+    assert answers[0].is_closed
+    assert sum("stream=true" in line for line in h.log_lines) == 1
+    assert h.gw.memory.held == 0
+
+    monkeypatch.undo()
+    r = await asyncio.wait_for(h.client.post(CHAT, json=msg(), headers=h.auth(key)), 2)
+    assert r.status_code == 200
+
+
+async def test_job_survives_its_submitter_leaving(h):
+    key = h.key()
+    submitter = Caller(h, "/v1/jobs", key, msg(delay=0.1))
+    await until(lambda: h.backend.running == 1)
+    submitter.leave()
+    await asyncio.wait_for(submitter.task, 1)
+    assert submitter.status == 202
+    job, = h.gw.jobs.values()
+    await until(lambda: job.finished is not None)
+    assert job.status == "succeeded" and slot(h).running == 0
+
+
+# --- Memory held by request bodies -------------------------------------------
+
+MIB = 1024 * 1024
+
+
+def send_in_pieces(caller, h, pieces, last=True):
+    """Have this caller send its body as `pieces` of 1 KiB, and without `last`
+    never finish it. Returns the bytes held by the gateway as each is read.
+    Call it before the caller's task has started."""
+    held = []
+
+    class Messages(list):
+        refs = []  # how many references the first piece has, as each is read
+
+        def count_refs(self):
+            return sys.getrefcount(self.first)
+
+        def pop(self, *a):
+            held.append(h.gw.memory.held)
+            self.refs.append(self.count_refs())
+            return super().pop(*a)
+
+    messages = Messages({"type": "http.request", "body": bytes(bytearray(1024)),
+                         "more_body": True} for _ in range(pieces))
+    messages.first = messages[-1]["body"]  # they are taken from the end
+    if last:
+        messages[0]["more_body"] = False
+    caller._messages = messages
+    return held
+
+
+async def test_large_bodies_are_refused_beyond_the_shared_limit(make):
+    h = await make(max_body_mb=1, max_held_mb=2)
+    key = h.key()
+    h.backend.delay = 0.3
+    big = msg(pad="x" * (MIB - 1000))
+    rs = await asyncio.gather(*[h.client.post(CHAT, json=big, headers=h.auth(key))
+                                for _ in range(5)])
+    assert sorted(r.status_code for r in rs) == [200, 200, 503, 503, 503]
+    for r in rs:
+        if r.status_code == 503:
+            assert r.json()["error"]["code"] == "queue_full" and "retry-after" in r.headers
+    assert h.gw.memory.held == 0
+    assert (await h.client.post(CHAT, json=big, headers=h.auth(key))).status_code == 200
+
+
+async def test_body_without_a_declared_length_is_counted_as_it_arrives(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB // 2)))
+    await until(lambda: h.backend.running == 1)
+    assert MIB // 2 < h.gw.memory.held < MIB
+
+    async def chunks():
+        for _ in range(6):
+            yield b" " * (MIB // 10)
+        yield json.dumps(msg()).encode()
+
+    r = await h.client.post(CHAT, content=chunks(), headers=h.auth(key))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "queue_full"
+    await asyncio.wait_for(first.task, 2)
+    assert first.status == 200 and h.gw.memory.held == 0
+    r = await h.client.post(CHAT, content=chunks(), headers=h.auth(key))
+    assert r.status_code == 200
+
+
+async def test_full_queue_and_spent_rate_read_the_body_but_keep_none(make):
+    h = await make(max_queue=1)
+    key, limited = h.key(), h.key("limited", rpm=1)
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(limited))).status_code == 200
+    over = Caller(h, CHAT, limited, msg())
+    held = send_in_pieces(over, h, 5)
+    await asyncio.wait_for(over.task, 1)
+    assert over.status == 429 and held == [0] * 5
+
+    running = Caller(h, CHAT, key, msg(delay=0.3))
+    await until(lambda: h.backend.running == 1)
+    waiting = Caller(h, CHAT, key, msg())
+    await until(lambda: slot(h).waiting == 1)
+    before = h.gw.memory.held
+    for path in (CHAT, "/v1/jobs"):
+        late = Caller(h, path, key, msg())
+        held = send_in_pieces(late, h, 5)
+        await asyncio.wait_for(late.task, 1)
+        assert late.status == 503 and held == [before] * 5
+    await asyncio.wait_for(asyncio.gather(running.task, waiting.task), 2)
+    assert (running.status, waiting.status) == (200, 200)
+
+
+async def test_body_refused_part_way_is_let_go_and_read_to_its_end(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB - 3000)))
+    await until(lambda: h.backend.running == 1)
+    before = h.gw.memory.held
+    late = Caller(h, CHAT, key, msg())
+    held = send_in_pieces(late, h, 10)
+    messages = late._messages
+    await asyncio.wait_for(late.task, 1)
+    assert late.status == 503 and len(held) == 10
+    assert max(held) > before and held[-1] == before
+    # Let go in fact, not only in the count: only this test still has the first piece.
+    assert messages.refs[-1] == messages.count_refs()
+    await asyncio.wait_for(first.task, 2)
+    assert first.status == 200 and h.gw.memory.held == 0
+
+
+async def test_reading_a_refused_body_ends(make, monkeypatch):
+    monkeypatch.setattr("homecooked_ai.app.DISCARD_SECONDS", 0.1)
+    h = await make(max_body_mb=1)
+    key = h.key(rpm=1)
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(key))).status_code == 200
+    stalled = Caller(h, CHAT, key, msg())
+    send_in_pieces(stalled, h, 3, last=False)
+    await asyncio.wait_for(stalled.task, 1)
+    assert stalled.status == 429
+
+    monkeypatch.setattr("homecooked_ai.app.DISCARD_SECONDS", 30)
+    endless = Caller(h, CHAT, key, msg())
+    held = send_in_pieces(endless, h, 3000)
+    await asyncio.wait_for(endless.task, 1)
+    assert endless.status == 429 and len(held) == 1025
+
+    leaver = Caller(h, CHAT, key, msg())
+    send_in_pieces(leaver, h, 3, last=False)
+    leaver.leave()
+    await asyncio.wait_for(leaver.task, 1)
+    assert "status=499" in h.log_lines[-1]
+
+
+async def test_refused_requests_do_not_use_up_the_rate(h):
+    key = h.key(models=["m1"], rpm=1)
+    r = await h.client.post(CHAT, json=msg("m2"), headers=h.auth(key))
+    assert r.status_code == 403
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(key))).status_code == 200
+
+
+async def test_full_queue_of_one_backend_leaves_an_idle_one_open(make):
+    h = await make(max_queue=0, config={
+        "backends": [{"name": "a", "url": "http://backend/v1"},
+                     {"name": "b", "url": "http://backend/v1"}],
+        "models": [{"name": "m1", "backend": "a"}, {"name": "m2", "backend": "b"}]})
+    key = h.key()
+    running = Caller(h, CHAT, key, msg("m1", delay=0.3))
+    await until(lambda: h.backend.running == 1)
+    assert (await h.client.post(CHAT, json=msg("m1"), headers=h.auth(key))).status_code == 503
+    assert (await h.client.post(CHAT, json=msg("m2"), headers=h.auth(key))).status_code == 200
+    await asyncio.wait_for(running.task, 2)
+
+
+async def test_every_ending_gives_its_memory_back(make):
+    h = await make(max_queue=1, max_wait=1)
+    key = h.key()
+
+    async def ending(path, body, status):
+        r = await h.client.post(path, json=body, headers=h.auth(key))
+        assert r.status_code == status, r.text
+        assert h.gw.memory.held == 0
+
+    await ending(CHAT, msg(), 200)
+    await ending(CHAT, msg(stream=True), 200)
+    await ending(CHAT, {"messages": []}, 400)
+    await ending(CHAT, msg("nope"), 404)
+    await ending("/v1/jobs", msg(stream=True), 400)
+    h.backend.fail_status = 400
+    await ending(CHAT, msg(), 400)
+    h.backend.fail_status = None
+
+    leaver = Caller(h, CHAT, key, msg(delay=30))
+    await until(lambda: h.backend.running == 1)
+    held = h.gw.memory.held
+    assert held > 0
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.json()["error"]["code"] == "queue_timeout" and h.gw.memory.held == held
+    leaver.leave()
+    await asyncio.wait_for(leaver.task, 1)
+    assert h.gw.memory.held == 0
+
+    r = await h.client.post("/v1/jobs", json=msg(delay=0.1), headers=h.auth(key))
+    assert r.status_code == 202 and h.gw.memory.held > 0
+    await until(lambda: all(j.finished for j in h.gw.jobs.values()))
+    await until(lambda: h.gw.memory.held == 0)
+
+
+def test_held_limit_must_fit_one_body(monkeypatch):
+    from homecooked_ai.settings import Settings
+    monkeypatch.setenv("MAX_HELD_MB", "")
+    assert Settings.from_env().max_held_mb == 256
+    monkeypatch.setenv("MAX_BODY_MB", "300")
+    assert Settings.from_env().max_held_mb == 300
+    monkeypatch.delenv("MAX_HELD_MB")
+    assert Settings.from_env().max_held_mb == 300
+    monkeypatch.setenv("MAX_HELD_MB", "256")
+    with pytest.raises(ValueError, match="MAX_HELD_MB"):
+        Settings.from_env()
+
+
+class Trickler(Caller):
+    """Once its messages are sent, it goes on sending one byte at a time."""
+
+    async def _receive(self) -> dict:
+        if self._messages:
+            return self._messages.pop()
+        await asyncio.sleep(0.02)
+        return {"type": "http.request", "body": b" ", "more_body": True}
+
+
+@pytest.mark.parametrize("path", [CHAT, "/v1/jobs"])
+@pytest.mark.parametrize("sender, idle, overall", [(Caller, 0.3, 30), (Trickler, 30, 0.3)])
+async def test_upload_that_does_not_end_gives_up_its_share(
+        make, monkeypatch, path, sender, idle, overall):
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_IDLE_SECONDS", idle, raising=False)
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_SECONDS", overall, raising=False)
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    slow = sender(h, path, key, msg())
+    send_in_pieces(slow, h, 1023, last=False)
+    await until(lambda: h.gw.memory.held >= 1023 * 1024)
+    other = msg(pad="x" * 2000)
+    assert (await h.client.post(CHAT, json=other, headers=h.auth(key))).status_code == 503
+    await asyncio.wait_for(slow.task, 2)
+    assert slow.status == 408 and h.gw.memory.held == 0
+    assert f"path={path}" in h.log_lines[-1] and "status=408" in h.log_lines[-1]
+    assert (await h.client.post(CHAT, json=other, headers=h.auth(key))).status_code == 200
+
+
+async def test_slow_upload_is_told_why_and_a_steady_one_is_served(h, monkeypatch):
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_IDLE_SECONDS", 0.2, raising=False)
+    key = h.key()
+
+    async def stalled():
+        yield b'{"model": '
+        await asyncio.sleep(1)
+        yield b'"m1"}'
+
+    r = await h.client.post(CHAT, content=stalled(), headers=h.auth(key))
+    assert r.status_code == 408 and r.json()["error"]["code"] == "upload_timeout"
+    assert r.headers["connection"] == "close"  # the rest of the body is not read
+
+    async def steady():  # longer than the idle limit in all, but never idle for so long
+        for byte in json.dumps(msg()).encode().split(b" "):
+            yield byte
+            await asyncio.sleep(0.05)
+
+    r = await h.client.post(CHAT, content=steady(), headers=h.auth(key))
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("pad", ['"' + "\u00e9" * 200_000 + '"',
+                                 "[" + ",".join(["9E15"] * 80_000) + "]"])
+async def test_body_that_grows_when_encoded_must_fit_too(make, pad):
+    h = await make(max_body_mb=1, max_held_mb=2)
+    key, once = h.key(), h.key("once", rpm=1)
+    raw = ('{"model": "m1", "pad": ' + pad + "}").encode()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB - 3000)))
+    await until(lambda: h.backend.running == 1)
+    before = h.gw.memory.held
+    assert before + len(raw) < 2 * MIB  # it fits as sent, but not as encoded
+    r = await h.client.post(CHAT, content=raw, headers=h.auth(once))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "queue_full"
+    assert "retry-after" in r.headers and h.gw.memory.held == before
+    await asyncio.wait_for(first.task, 2)
+    # The refusal did not use up the rate, and the backend gets the same content.
+    assert (await h.client.post(CHAT, content=raw, headers=h.auth(once))).status_code == 200
+    assert h.backend.received[-1]["pad"] == json.loads(pad) and h.gw.memory.held == 0
+
+
+async def test_body_that_can_never_fit_once_encoded_gets_413(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    raw = ('{"model": "m1", "pad": "' + "\u00e9" * 200_000 + '"}').encode()
+    r = await h.client.post(CHAT, content=raw, headers=h.auth(h.key()))
+    assert r.status_code == 413 and r.json()["error"]["code"] == "request_too_large"
+    assert "retry-after" not in r.headers and h.gw.memory.held == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_request_cancelled_as_it_gets_its_turn_gives_it_back(
+        make, tmp_path, stream, cancels):
+    h = await make(lock_file=str(tmp_path / "lock"))
+    key = h.key()
+    for steps in range(30):  # cancel it at each point around being given the slot
+        await h.gw.scheduler.acquire("backend", 0, 1)
+        caller = Caller(h, CHAT, key, msg(stream=stream, delay=0.2))
+        await until(lambda: slot(h).waiting == 1)
+        h.gw.scheduler.release("backend")
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        for _ in range(cancels):
+            caller.task.cancel()
+            await asyncio.sleep(0)
+        await asyncio.wait({caller.task}, timeout=2)
+        assert caller.task.cancelled(), steps
+        assert (slot(h).running, h.gw.lock._holders, h.gw.memory.held) == (0, 0, 0), steps
+
+
+async def test_request_cancelled_as_the_backend_answers_closes_the_answer(h, monkeypatch):
+    closed = []
+
+    class Answer:
+        async def aclose(self):
+            closed.append(self)
+
+    async def answers_all_the_same(p):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return Answer()
+
+    monkeypatch.setattr(h.gw, "send", answers_all_the_same)
+    caller = Caller(h, CHAT, h.key(), msg(stream=True))
+    await until(lambda: slot(h).running == 1)
+    caller.task.cancel()
+    await asyncio.wait({caller.task}, timeout=2)
+    assert caller.task.cancelled() and len(closed) == 1
+    assert slot(h).running == 0 and h.gw.memory.held == 0

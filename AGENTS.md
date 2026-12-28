@@ -75,6 +75,14 @@ built to match it. This file adds only what the README does not say.
   temporary folder; never let a test install or start a real service.
 - Gateway tests: `cd gateway && uv run pytest -q` (installs from `uv.lock`,
   dev tools included; in-process fake backend, no network).
+- Container tests, Linux only: `tests/gateway_exposure_test.py` (unwanted
+  traffic, about 2 minutes) and `tests/gateway_lock_test.py` (`LOCK_FILE` between
+  host and container, and callers that disconnect, about 25 s) and
+  `tests/gateway_refusal_test.py` (whether refused callers can read the answer;
+  needs curl). They need an existing
+  `homecooked-ai-gateway:local` image built from the same checkout, and use
+  their own container, port, keys and lock file with a stub backend. Never
+  point them at a running gateway or a lock file in use.
 - Cover the error table in the README: each status and `code` has a test.
 
 ## Repository rules
