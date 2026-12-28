@@ -166,6 +166,14 @@ check ".env comments: setup exits 0" [ $? -eq 0 ]
 check ".env comments: comment after GATEWAY_PORT dropped" sh -c 'printf "%s\n" "$1" | grep -qx "Local base URL:  http://127.0.0.1:9123/v1"' _ "$OUT"
 check ".env comments: serve.json has clean ports" grep -q '"Proxy": "http://127.0.0.1:9123"' "$d/state/tailscale/serve.json"
 check ".env comments: quoted TS_HTTPS_PORT" grep -q '"8443"' "$d/state/tailscale/serve.json"
+# The Tailscale container loads serve.json again when it changes, so a rerun
+# with --no-start must put all three settings in it.
+sed -i.orig -e 's/^GATEWAY_PORT=.*/GATEWAY_PORT=9124/' -e 's/^TS_HTTPS_PORT=.*/TS_HTTPS_PORT=10000/' \
+  -e 's/^TS_FUNNEL=.*/TS_FUNNEL=true/' "$d/.env" && rm -f "$d/.env.orig"
+(cd "$d" && HOMECOOKED_OS=Linux bash ./setup --yes --no-start >/dev/null 2>&1)
+check "changed ports and Funnel: --no-start rewrites serve.json" sh -c '
+  grep -q "\"Proxy\": \"http://127.0.0.1:9124\"" "$1" && grep -q "\"10000\": { \"HTTPS\"" "$1" &&
+  grep -q "AllowFunnel.*:10000\": true" "$1" && ! grep -q 8443 "$1"' _ "$d/state/tailscale/serve.json"
 check ".env comments: # inside a value kept" contains "$OUT" "https://a#b."
 
 # 4. macOS with a lock file: warn that Mac processes are not excluded.

@@ -533,9 +533,17 @@ A comment goes on its own line, or after a value with a space before the `#`
 quotes. Never put a comment after an empty value: Docker Compose, and so the
 gateway and setup, take `LOCK_FILE=   # none` to mean the value `# none`.
 
-After changing `.env`, apply it with `docker compose up -d`. If you change
-`GATEWAY_PORT`, `TS_HTTPS_PORT` or `TS_FUNNEL`, rerun `./setup --no-start` first
-so it regenerates `state/tailscale/serve.json`.
+After changing `.env`, apply it with `docker compose up -d`, or with `./setup`
+if the gateway runs [without Docker](#without-docker) or the front door is
+[this machine's Tailscale](#this-machines-tailscale).
+
+With the `tailscale` container, if you change `GATEWAY_PORT`, `TS_HTTPS_PORT`
+or `TS_FUNNEL`, rerun `./setup --no-start` first so it regenerates
+`state/tailscale/serve.json`. `docker compose up -d` does not restart the
+container when only that file changed; the container watches the file and loads
+it by itself. If the old address or port stays in use, which can happen on
+macOS, where Docker's VM may not pass the change on, run
+`docker compose restart tailscale`.
 
 ### `config.toml`
 
@@ -880,7 +888,7 @@ Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 | Cloudflare returns 524 after about two minutes | The job waited or ran too long without sending data. Use `stream: true` or `POST /v1/jobs`. |
 | Cloudflare returns 403 or a login page | The Access service token headers are missing or wrong. |
 | The Tailscale URL does not resolve | Check `docker compose logs tailscale`. MagicDNS and HTTPS certificates must be on; a new name can take a few minutes to resolve. |
-| Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`. |
+| Funnel URL works on the tailnet only | The tailnet policy must allow Funnel for the node, and `TS_FUNNEL=true`. Rerun `./setup --no-start` and `docker compose up -d`, then, if it stays that way, `docker compose restart tailscale`. |
 | `docker compose up` says port 8642 is in use | Change `GATEWAY_PORT` in `.env` and rerun `./setup --no-start`. |
 | 502 `backend_unavailable` on macOS | `BACKEND_URL` must use `host.docker.internal`, not `127.0.0.1`, for a server on the Mac. Rerun `./setup --force`, or edit `.env`. |
 | macOS: the gateway runs but `127.0.0.1:8642` does not answer | `.env` lacks `COMPOSE_FILE=compose.yaml:compose.macos.yaml`, so host networking is used inside Docker's VM. Add it and run `docker compose up -d`. |
