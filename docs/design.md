@@ -98,8 +98,8 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 
 ## Logs
 
-One line per request: time, key name, model, status, queue wait, run time and
-sizes. Never prompts, images or outputs.
+One line per request, including refused ones: time, path, key name, model,
+status, queue wait, run time and sizes. Never prompts, images or outputs.
 
 ## CLI
 

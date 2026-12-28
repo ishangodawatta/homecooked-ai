@@ -457,6 +457,13 @@ class RelayResponse(StreamingResponse):
 
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
+    def refuse(rid: str, e: ApiError, path: str, key: Key | None = None,
+               p: Prepared | None = None) -> Response:
+        """Log a refused call and answer it. `path` is a route, never the path as
+        sent, which could hold anything."""
+        gw.log_request(rid, p, key, e.status, None, None, 0, path=path)
+        return e.response(rid)
+
     async def chat(request: Request) -> Response:
         return await relay_api(request, CHAT)
 
@@ -472,8 +479,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             wait = await while_connected(request, gw.admit(p),
                                          undo=lambda _: gw.finish(p, None))
         except ApiError as e:
-            gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
-            return e.response(rid)
+            return refuse(rid, e, f"/v1/{api}", key, p)
         except ClientDisconnect:
             gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{api}")
             return Response(status_code=499)
@@ -546,7 +552,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/v1/models")
         created = int(time.time())
         seen, data = set(), []
         for name, backend in gw.config.offered():
@@ -564,7 +570,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/status")
         backends = [{"name": b.name, "up": b.up,
                      "running": gw.scheduler.slots[b.name].running,
                      "concurrency": gw.scheduler.slots[b.name].concurrency}
@@ -628,8 +634,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 p.share.release()
                 raise
         except ApiError as e:
-            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/jobs")
-            return e.response(rid)
+            return refuse(rid, e, "/v1/jobs", key, p)
         except ClientDisconnect:  # before the whole job had arrived
             gw.log_request(rid, p, key, 499, None, None, 0, path="/v1/jobs")
             return Response(status_code=499)
@@ -649,11 +654,11 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
         except ApiError as e:
-            return e.response(rid)
+            return refuse(rid, e, "/v1/jobs/{id}")
         job = gw.jobs.get(request.path_params["job_id"])
         if job is None or job.key != key.name:
-            return ApiError(404, "invalid_request_error", "job_not_found",
-                            "No such job.").response(rid)
+            return refuse(rid, ApiError(404, "invalid_request_error", "job_not_found",
+                                        "No such job."), "/v1/jobs/{id}", key)
         return JSONResponse(job.view(), headers={"X-Request-Id": rid})
 
     async def not_found(request: Request, exc) -> Response:

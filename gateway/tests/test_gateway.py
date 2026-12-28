@@ -57,6 +57,48 @@ async def test_streaming_is_relayed(h):
     assert h.gw.scheduler.slots["backend"].running == 0
 
 
+@pytest.mark.parametrize("method, path, logged", [
+    ("GET", "/v1/models", "/v1/models"),
+    ("GET", "/status", "/status"),
+    ("POST", "/v1/jobs", "/v1/jobs"),
+    ("GET", "/v1/jobs/SECRET-IN-PATH", "/v1/jobs/{id}"),
+])
+async def test_calls_with_a_bad_key_are_logged(h, method, path, logged):
+    for headers in ({}, h.auth("hck_SECRET-KEY")):
+        h.log_lines.clear()
+        r = await h.client.request(method, path, json=msg(), headers=headers)
+        assert r.status_code == 401
+        [line] = h.log_lines
+        assert f" request id={r.headers['x-request-id']} path={logged} status=401 " in line
+        assert "key=" not in line and "SECRET" not in line
+
+
+async def test_refused_jobs_are_logged(make):
+    h = await make(max_queue=0)
+    key = h.key()
+    for body, status in ((msg(stream=True), 400), (msg("nope"), 404), (msg(), 503)):
+        h.log_lines.clear()
+        r = await h.client.post("/v1/jobs", json=body, headers=h.auth(key))
+        assert r.status_code == status
+        [line] = h.log_lines
+        assert "path=/v1/jobs key=t" in line and f"status={status}" in line
+        assert "SECRET" not in line and key not in line
+    h.log_lines.clear()
+    r = await h.client.get("/v1/jobs/SECRET-IN-PATH", headers=h.auth(key))
+    assert r.status_code == 404
+    [line] = h.log_lines
+    assert "path=/v1/jobs/{id} key=t status=404" in line and "SECRET" not in line
+
+
+async def test_successful_reads_are_not_logged(h):
+    key = h.key()
+    for path in ("/health", "/v1/models", "/status"):
+        assert (await h.client.get(path, headers=h.auth(key))).status_code == 200
+    r = await h.client.post("/v1/jobs", json=msg(), headers=h.auth(key))
+    await h.client.get(r.headers["location"], headers=h.auth(key))
+    assert [line.split()[2] for line in h.log_lines] == ["job"]
+
+
 def sse(*events, end="\n\n") -> bytes:
     return "".join(f"data: {e if isinstance(e, str) else json.dumps(e)}{end}"
                    for e in events).encode()
@@ -781,11 +823,12 @@ async def test_reading_a_refused_body_ends(make, monkeypatch):
     await asyncio.wait_for(endless.task, 1)
     assert endless.status == 429 and len(held) == 1025
 
-    leaver = Caller(h, CHAT, key, msg())
-    send_in_pieces(leaver, h, 3, last=False)
-    leaver.leave()
-    await asyncio.wait_for(leaver.task, 1)
-    assert "status=499" in h.log_lines[-1]
+    for path in (CHAT, "/v1/jobs"):
+        leaver = Caller(h, path, key, msg())
+        send_in_pieces(leaver, h, 3, last=False)
+        leaver.leave()
+        await asyncio.wait_for(leaver.task, 1)
+        assert f"path={path} " in h.log_lines[-1] and "status=499" in h.log_lines[-1]
 
 
 async def test_refused_requests_do_not_use_up_the_rate(h):
