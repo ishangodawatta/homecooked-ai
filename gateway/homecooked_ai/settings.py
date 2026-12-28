@@ -69,6 +69,7 @@ class Settings:
     max_queue: int = 32
     max_wait: int = 300
     max_body_mb: int = 20
+    max_held_mb: int = 256
     default_rpm: int = 0
     job_ttl: int = 3600
     lock_file: str = ""
@@ -78,6 +79,10 @@ class Settings:
     config_file: str = "config/config.toml"
     health_interval: int = 30
     cors_origins: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.max_held_mb < self.max_body_mb:
+            raise ValueError("MAX_HELD_MB must be at least MAX_BODY_MB")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -91,6 +96,7 @@ class Settings:
             max_queue=_int("MAX_QUEUE", 32),
             max_wait=_int("MAX_WAIT_SECONDS", 300),
             max_body_mb=_int("MAX_BODY_MB", 20),
+            max_held_mb=_int("MAX_HELD_MB", 256),
             default_rpm=_int("DEFAULT_RPM", 0),
             job_ttl=_int("JOB_TTL_SECONDS", 3600),
             lock_file=_str("LOCK_FILE", ""),

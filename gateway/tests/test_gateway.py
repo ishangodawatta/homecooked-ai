@@ -548,3 +548,143 @@ async def test_job_survives_its_submitter_leaving(h):
     job, = h.gw.jobs.values()
     await until(lambda: job.finished is not None)
     assert job.status == "succeeded" and slot(h).running == 0
+
+
+# --- Memory held by request bodies -------------------------------------------
+
+MIB = 1024 * 1024
+
+
+def count_reads(caller):
+    """Count how often the gateway asks this caller for its body. Call it
+    before the caller's task has started."""
+    reads = []
+    original = caller._messages
+
+    class Messages(list):
+        def pop(self, *a):
+            reads.append(1)
+            return super().pop(*a)
+
+    caller._messages = Messages(original)
+    return reads
+
+
+async def test_large_bodies_are_refused_beyond_the_shared_limit(make):
+    h = await make(max_body_mb=1, max_held_mb=2)
+    key = h.key()
+    h.backend.delay = 0.3
+    big = msg(pad="x" * (MIB - 1000))
+    rs = await asyncio.gather(*[h.client.post(CHAT, json=big, headers=h.auth(key))
+                                for _ in range(5)])
+    assert sorted(r.status_code for r in rs) == [200, 200, 503, 503, 503]
+    for r in rs:
+        if r.status_code == 503:
+            assert r.json()["error"]["code"] == "queue_full" and "retry-after" in r.headers
+    assert h.gw.memory.held == 0
+    assert (await h.client.post(CHAT, json=big, headers=h.auth(key))).status_code == 200
+
+
+async def test_body_without_a_declared_length_is_counted_as_it_arrives(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB // 2)))
+    await until(lambda: h.backend.running == 1)
+    assert MIB // 2 < h.gw.memory.held < MIB
+
+    async def chunks():
+        for _ in range(6):
+            yield b" " * (MIB // 10)
+        yield json.dumps(msg()).encode()
+
+    r = await h.client.post(CHAT, content=chunks(), headers=h.auth(key))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "queue_full"
+    await asyncio.wait_for(first.task, 2)
+    assert first.status == 200 and h.gw.memory.held == 0
+    r = await h.client.post(CHAT, content=chunks(), headers=h.auth(key))
+    assert r.status_code == 200
+
+
+async def test_full_queue_and_spent_rate_refuse_before_reading_the_body(make):
+    h = await make(max_queue=1)
+    key, limited = h.key(), h.key("limited", rpm=1)
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(limited))).status_code == 200
+    over = Caller(h, CHAT, limited, msg())
+    reads = count_reads(over)
+    await asyncio.wait_for(over.task, 1)
+    assert over.status == 429 and not reads
+
+    running = Caller(h, CHAT, key, msg(delay=0.3))
+    await until(lambda: h.backend.running == 1)
+    waiting = Caller(h, CHAT, key, msg())
+    await until(lambda: slot(h).waiting == 1)
+    for path in (CHAT, "/v1/jobs"):
+        late = Caller(h, path, key, msg())
+        reads = count_reads(late)
+        await asyncio.wait_for(late.task, 1)
+        assert late.status == 503 and not reads
+    await asyncio.wait_for(asyncio.gather(running.task, waiting.task), 2)
+    assert (running.status, waiting.status) == (200, 200)
+
+
+async def test_refused_requests_do_not_use_up_the_rate(h):
+    key = h.key(models=["m1"], rpm=1)
+    r = await h.client.post(CHAT, json=msg("m2"), headers=h.auth(key))
+    assert r.status_code == 403
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(key))).status_code == 200
+
+
+async def test_full_queue_of_one_backend_leaves_an_idle_one_open(make):
+    h = await make(max_queue=0, config={
+        "backends": [{"name": "a", "url": "http://backend/v1"},
+                     {"name": "b", "url": "http://backend/v1"}],
+        "models": [{"name": "m1", "backend": "a"}, {"name": "m2", "backend": "b"}]})
+    key = h.key()
+    running = Caller(h, CHAT, key, msg("m1", delay=0.3))
+    await until(lambda: h.backend.running == 1)
+    assert (await h.client.post(CHAT, json=msg("m1"), headers=h.auth(key))).status_code == 503
+    assert (await h.client.post(CHAT, json=msg("m2"), headers=h.auth(key))).status_code == 200
+    await asyncio.wait_for(running.task, 2)
+
+
+async def test_every_ending_gives_its_memory_back(make):
+    h = await make(max_queue=1, max_wait=1)
+    key = h.key()
+
+    async def ending(path, body, status):
+        r = await h.client.post(path, json=body, headers=h.auth(key))
+        assert r.status_code == status, r.text
+        assert h.gw.memory.held == 0
+
+    await ending(CHAT, msg(), 200)
+    await ending(CHAT, msg(stream=True), 200)
+    await ending(CHAT, {"messages": []}, 400)
+    await ending(CHAT, msg("nope"), 404)
+    await ending("/v1/jobs", msg(stream=True), 400)
+    h.backend.fail_status = 400
+    await ending(CHAT, msg(), 400)
+    h.backend.fail_status = None
+
+    leaver = Caller(h, CHAT, key, msg(delay=30))
+    await until(lambda: h.backend.running == 1)
+    held = h.gw.memory.held
+    assert held > 0
+    r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
+    assert r.json()["error"]["code"] == "queue_timeout" and h.gw.memory.held == held
+    leaver.leave()
+    await asyncio.wait_for(leaver.task, 1)
+    assert h.gw.memory.held == 0
+
+    r = await h.client.post("/v1/jobs", json=msg(delay=0.1), headers=h.auth(key))
+    assert r.status_code == 202 and h.gw.memory.held > 0
+    await until(lambda: all(j.finished for j in h.gw.jobs.values()))
+    await until(lambda: h.gw.memory.held == 0)
+
+
+def test_held_limit_must_fit_one_body(monkeypatch):
+    from homecooked_ai.settings import Settings
+    monkeypatch.setenv("MAX_BODY_MB", "300")
+    with pytest.raises(ValueError, match="MAX_HELD_MB"):
+        Settings.from_env()
+    monkeypatch.setenv("MAX_HELD_MB", "300")
+    assert Settings.from_env().max_held_mb == 300

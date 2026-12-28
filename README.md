@@ -503,6 +503,7 @@ tell them apart.
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
 | `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
 | `MAX_BODY_MB` | `20` | Largest request body, in MiB. Beyond this: 413. |
+| `MAX_HELD_MB` | `256` | Request bodies held at once, in MiB: arriving, waiting and running together. Beyond this: 503 `queue_full`. At least `MAX_BODY_MB`. See [Limits](#limits). |
 | `DEFAULT_RPM` | `0` | Requests per minute for keys without their own `rpm`. `0`: no limit. |
 | `JOB_TTL_SECONDS` | `3600` | How long a finished `/v1/jobs` result is kept. |
 | `LOCK_FILE` | empty | Absolute host path of a lock file held around each job. Empty: no lock. |
@@ -726,7 +727,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
-| 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting. | yes |
+| 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
 | 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
 | 504 | `server_error` | `backend_timeout` | The backend took longer than `BACKEND_TIMEOUT_SECONDS`. | no |
 
@@ -776,11 +777,20 @@ shares one lock.
 | Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
 | Request body size | `MAX_BODY_MB` | 413 |
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
+| Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
 | Time running | `BACKEND_TIMEOUT_SECONDS` | 504 |
 | Jobs running per backend | `concurrency`, `MAX_CONCURRENCY` | the queue |
 
 Rate limits count requests over a sliding 60-second window, kept in memory.
+
+A key over its rate is refused before its body is read, and so is any request
+while the queue is full and every backend is busy. `MAX_HELD_MB` limits the bodies of requests that are still
+arriving, waiting or running, so many large uploads at once cannot use up the
+machine's memory. Fewer than `MAX_QUEUE` jobs then fit if they are large: with
+the defaults, 12 of 20 MiB. The gateway uses more memory than `MAX_HELD_MB`:
+its own, about 40 MiB, and working copies of the bodies it is reading or
+sending.
 
 ## Logs
 
