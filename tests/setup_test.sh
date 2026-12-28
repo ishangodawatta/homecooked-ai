@@ -7,7 +7,8 @@
 # are tested on either machine. The tailscale-host cases run the start path
 # with stub docker and tailscale commands (HOMECOOKED_TAILSCALE), and the
 # --no-docker cases with stub uv, systemctl and launchctl and a throwaway
-# HOME, the stub backend standing in for the gateway's /health. Nothing here
+# HOME, the stub backend standing in for the gateway's /health. The results do
+# not depend on whether this machine runs the gateway itself. Nothing here
 # calls a real model server, starts containers or services, or changes this
 # machine's Tailscale.
 
@@ -32,6 +33,21 @@ trap cleanup EXIT
 # A regular file: a here-string on /dev/stdin is a pipe in newer bash, not a file.
 TS_KEY_FILE=$WORK/tskey
 printf 'tskey-test\n' > "$TS_KEY_FILE"
+
+# --- This machine's own services ---------------------------------------------
+
+# Stand-ins for the machine's own commands, as if the gateway and Tailscale
+# were installed and running on it. Cases put their stubs before these on PATH;
+# a call that gets this far is logged, and fails the last check.
+mkdir -p "$WORK/host"
+export HOST_LOG="$WORK/host.log"
+: > "$HOST_LOG"
+for c in launchctl systemctl loginctl tailscale; do
+  # shellcheck disable=SC2016  # expanded when the stand-in runs
+  printf '#!/bin/sh\nprintf "%%s %%s\\n" %s "$*" >> "$HOST_LOG"\n' "$c" > "$WORK/host/$c"
+done
+chmod +x "$WORK/host/"*
+export PATH="$WORK/host:$PATH"
 
 # --- Stub backend -----------------------------------------------------------
 
@@ -152,6 +168,12 @@ cat > "$WORK/bin/docker" <<'EOF'
 # Stub docker: every command succeeds and starts nothing.
 exit 0
 EOF
+# Stub launchctl: the gateway is not installed as a service. Without it, setup
+# would ask this machine's launchd, and refuse to start if the gateway runs.
+cat > "$WORK/bin/launchctl" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
 cat > "$WORK/tailscale" <<'EOF'
 #!/bin/sh
 # Stub tailscale. TS_STUB_CFG: file with the "serve status --json" output.
@@ -172,7 +194,7 @@ case "$1 $2" in
     ;;
 esac
 EOF
-chmod +x "$WORK/bin/docker" "$WORK/tailscale"
+chmod +x "$WORK/bin/"* "$WORK/tailscale"
 export TS_STUB_LOG="$WORK/ts.log" TS_STUB_CFG="$WORK/ts.cfg"
 
 # ts_setup DIR ARGS...: run setup with the stubs, the stub backend standing in
@@ -461,6 +483,9 @@ sys.exit(0 if p and all(x[\"host_ip\"] == \"127.0.0.1\" for x in p) else 1)"' _ 
 else
   printf 'skip compose: docker compose is not available\n'
 fi
+
+OUT=$(cat "$HOST_LOG")
+check "isolation: this machine's own services and Tailscale never called" [ -z "$OUT" ]
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
