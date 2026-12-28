@@ -755,7 +755,7 @@ unfinished `/v1/jobs`.
 
 Set `LOCK_FILE` to an absolute host path, such as `/var/lock/infer.lock`, and
 every job holds an exclusive `flock` on that file while it runs. Any other
-program can take the same lock to have the hardware to itself: running jobs
+program can take the same lock to stop the gateway starting jobs: running jobs
 finish, new ones wait until the lock is released, and waiting counts towards
 `MAX_WAIT_SECONDS`.
 
@@ -763,6 +763,11 @@ finish, new ones wait until the lock is released, and waiting counts towards
 # Run a benchmark with the gateway paused. flock waits for the running job to finish.
 flock /var/lock/infer.lock ./run-benchmark.sh
 ```
+
+The lock does not unload models or free GPU memory: the model server may keep
+its model loaded while another program holds the lock. If that program needs
+the memory, unload the model once it has the lock, for example with
+`ollama stop gemma3:4b`.
 
 The lock is advisory: only programs that take it are kept out. The file must
 exist before the gateway starts (setup creates it), and the gateway's user
