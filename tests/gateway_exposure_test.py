@@ -42,7 +42,7 @@ async def no_key(gw: Gateway, report: Report) -> None:
             writer.close()
 
     before, _ = gw.memory_mib()
-    with HealthProber(gw.port) as prober:
+    with HealthProber(gw.port, every=0.002) as prober:
         got = await asyncio.gather(*(attempt() for _ in range(200)), return_exceptions=True)
     _, peak = gw.memory_mib()
     statuses = Counter(r if isinstance(r, int) else type(r).__name__ for r in got)
@@ -84,7 +84,7 @@ async def half_sent(gw: Gateway, report: Report) -> None:
 
 async def limited_key(gw: Gateway, report: Report) -> None:
     key = gw.keys["limited"]
-    with HealthProber(gw.port) as prober:
+    with HealthProber(gw.port, every=0.002) as prober:
         status, _, answer = await call(gw.port, key, chat_body(OTHER_MODEL))
         report.check((status, error_code(answer)) == (403, "model_not_allowed"),
                      "limited key: another model gets 403", f"{status} {error_code(answer)}")

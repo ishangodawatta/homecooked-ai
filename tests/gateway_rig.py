@@ -275,42 +275,54 @@ def probe(port: int, timeout: float = 5) -> float:
         conn.close()
 
 
-def _probe_until(port: int, stop, out) -> None:
-    took = []
+def _probe_until(port: int, every: float, stop, out) -> None:
+    probes = []  # when each started, and how long it took
     while True:
-        took.append(probe(port))
-        if len(took) == 1:
+        started = time.monotonic()
+        probes.append((started, probe(port)))
+        if len(probes) == 1:
             out.send(None)  # started
-        if stop.wait(0.2):
+        if stop.wait(every):
             break
-    out.send(took)
+    out.send(probes)
 
 
 class HealthProber:
-    """Calls /health five times a second from another process, so that this
-    process being busy does not look like a slow gateway."""
+    """Calls /health all the time from another process, so that this process
+    being busy does not look like a slow gateway. It pauses for `every` seconds
+    between calls: use a short pause for a short phase.
 
-    def __init__(self, port: int):
+    Only calls under way during the phase count. The one that shows the prober
+    has started ends before the traffic begins, so it proves nothing."""
+
+    def __init__(self, port: int, every: float = 0.2):
         ctx = multiprocessing.get_context("spawn")
         self._stop = ctx.Event()
         self._in, out = ctx.Pipe(duplex=False)
-        self._process = ctx.Process(target=_probe_until, args=(port, self._stop, out), daemon=True)
+        self._process = ctx.Process(target=_probe_until, args=(port, every, self._stop, out),
+                                    daemon=True)
 
     def __enter__(self) -> "HealthProber":
         self._process.start()
         if not self._in.poll(15):
             raise CannotRun("the /health prober did not start")
         self._in.recv()
+        self._began = time.monotonic()  # the same clock in every process on Linux
         return self
 
     def __exit__(self, *_: object) -> None:
+        ended = time.monotonic()
         self._stop.set()
-        self.took: list[float] = self._in.recv() if self._in.poll(15) else [math.inf]
+        probes = self._in.recv() if self._in.poll(15) else [(self._began, math.inf)]
+        self.took = [took for started, took in probes
+                     if started < ended and started + took > self._began]
         self._process.join(5)
         if self._process.is_alive():
             self._process.kill()
 
     def report(self, report: Report, phase: str) -> None:
+        if len(self.took) < 3 and max(self.took, default=0) < 1:
+            raise CannotRun(f"{phase}: only {len(self.took)} /health calls during the traffic")
         report.check(max(self.took) < 1, f"{phase}: /health answers within 1 s",
                      f"slowest {max(self.took):.3f} s of {len(self.took)}")
 
