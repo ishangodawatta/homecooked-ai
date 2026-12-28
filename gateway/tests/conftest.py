@@ -151,11 +151,13 @@ class Caller:
     """A caller that can disconnect, which httpx's in-process client cannot.
 
     Speaks ASGI to the gateway: sends the whole request at once, then stays
-    connected until leave().
+    connected until leave(). With `stall`, sending it a message of that ASGI
+    type does not finish, as when a connection's buffer is full.
     """
 
-    def __init__(self, h: Harness, path: str, key: str, body: dict):
+    def __init__(self, h: Harness, path: str, key: str, body: dict, stall: str = ""):
         self.status: int | None = None
+        self._stall = stall
         self._gone = asyncio.Event()
         self._messages = [{"type": "http.request", "body": json.dumps(body).encode(),
                            "more_body": False}]
@@ -175,6 +177,8 @@ class Caller:
     async def _send(self, message: dict) -> None:
         if message["type"] == "http.response.start":
             self.status = message["status"]
+        if message["type"] == self._stall:
+            await asyncio.Event().wait()
 
     def leave(self) -> None:
         self._gone.set()

@@ -8,7 +8,7 @@ import json
 import secrets
 import time
 from collections import defaultdict, deque
-from collections.abc import Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -384,6 +384,26 @@ async def while_connected(request: Request, work: Coroutine[None, None, T]) -> T
     return task.result()
 
 
+class RelayResponse(StreamingResponse):
+    """A StreamingResponse that awaits `cleanup` once when it ends, however it ends.
+
+    A `finally` inside the streamed generator is not enough: if the caller
+    leaves before the first chunk is asked for, the generator never starts, and
+    then its `finally` never runs.
+    """
+
+    def __init__(self, content: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[None]],
+                 **kwargs):
+        super().__init__(content, **kwargs)
+        self.cleanup = cleanup
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.cleanup()
+
+
 def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def chat(request: Request) -> Response:
@@ -429,7 +449,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:
-            # Until the backend answers; StreamingResponse watches from then on.
+            # Until the backend answers; RelayResponse watches from then on.
             upstream = await while_connected(request, gw.send(p))
         except ApiError as e:
             await gw.finish(p, None)
@@ -443,22 +463,26 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
             await gw.finish(p, None)
             raise
 
-        async def relay():
-            sent = 0
+        sent = 0
+
+        async def relay() -> AsyncIterator[bytes]:
+            nonlocal sent
+            async for chunk in upstream.aiter_raw():
+                sent += len(chunk)
+                yield chunk
+
+        async def cleanup() -> None:
             try:
-                async for chunk in upstream.aiter_raw():
-                    sent += len(chunk)
-                    yield chunk
-            finally:
                 await upstream.aclose()
+            finally:
                 ran = time.monotonic() - started
                 await gw.finish(p, ran)
                 gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent)
 
-        return StreamingResponse(relay(), status_code=upstream.status_code,
-                                 media_type=upstream.headers.get("content-type",
-                                                                 "text/event-stream"),
-                                 headers=headers)
+        return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
+                             media_type=upstream.headers.get("content-type",
+                                                             "text/event-stream"),
+                             headers=headers)
 
     async def models(request: Request) -> Response:
         rid = _rid()

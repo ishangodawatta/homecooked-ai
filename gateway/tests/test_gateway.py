@@ -538,6 +538,40 @@ async def test_caller_that_leaves_while_running_frees_the_slot(make, tmp_path, s
     assert "SECRET-PROMPT" not in "\n".join(h.log_lines)
 
 
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("stall", ["http.response.start", "http.response.body"])
+async def test_stream_is_cleaned_up_once_if_the_caller_has_already_left(
+        make, tmp_path, monkeypatch, path, stall):
+    """The caller leaves just as the backend answers, so the disconnection is
+    already pending when the streaming response starts. Stalled at its start,
+    the response is cancelled before the first chunk is asked for."""
+    lock = tmp_path / "gpu.lock"
+    lock.touch()
+    h = await make(lock_file=str(lock))
+    key = h.key()
+    send, answers = h.gw.send, []
+
+    async def send_then_leave(p):
+        answers.append(await send(p))
+        leaver.leave()
+        return answers[-1]
+
+    monkeypatch.setattr(h.gw, "send", send_then_leave)
+    leaver = Caller(h, path, key, msg(input="x", stream=True), stall=stall)
+    await asyncio.wait_for(leaver.task, 2)
+    assert leaver.status == 200  # the response had started: this is the case meant
+    # Exactly zero: a second clean-up would take them below it.
+    assert slot(h).running == 0 and h.gw.lock._holders == 0
+    assert not h.gw.lock.held_elsewhere()
+    assert answers[0].is_closed
+    assert sum("stream=true" in line for line in h.log_lines) == 1
+    assert h.gw.memory.held == 0
+
+    monkeypatch.undo()
+    r = await asyncio.wait_for(h.client.post(CHAT, json=msg(), headers=h.auth(key)), 2)
+    assert r.status_code == 200
+
+
 async def test_job_survives_its_submitter_leaving(h):
     key = h.key()
     submitter = Caller(h, "/v1/jobs", key, msg(delay=0.1))
