@@ -137,6 +137,10 @@ sed -i.orig '/^COMPOSE_FILE=/d' "$d/.env" && rm -f "$d/.env.orig"
 OUT=$(cd "$d" && HOMECOOKED_OS=Darwin bash ./setup --yes --no-start 2>&1)
 check "macOS old .env: warns that COMPOSE_FILE is missing" contains "$OUT" "no COMPOSE_FILE=compose.yaml:compose.macos.yaml"
 
+# 2z. Compose falls back to Docker's older builder where buildx is missing, and
+#     that builder has no RUN --mount.
+check "Dockerfile: builds without BuildKit" sh -c '! grep -Eq "^[^#]*--mount" "$1"' _ "$REPO/gateway/Dockerfile"
+
 # 3a. setup's get_env gives what `docker compose config` (v5.4.0) gives, also
 #     where that is surprising: a comment after an empty value is the value.
 eval "$(sed -n '/^get_env() {/,/^}/p' "$REPO/setup")"

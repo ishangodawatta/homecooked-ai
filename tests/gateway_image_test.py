@@ -8,6 +8,8 @@ the dev tools and uv are not. Then removes the image; the build cache stays.
 
 Needs Docker, and the internet for the build. Run:
     python3 tests/gateway_image_test.py [docker run options, such as --label a=b]
+With DOCKER_BUILDKIT=0 in the environment it uses Docker's older builder, which
+leaves the images it pulled and an untagged one from the build stage behind.
 """
 
 from __future__ import annotations
