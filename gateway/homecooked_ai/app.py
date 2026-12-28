@@ -408,21 +408,33 @@ async def _disconnected(request: Request) -> None:
         pass
 
 
-async def while_connected(request: Request, work: Coroutine[None, None, T]) -> T:
+async def while_connected(request: Request, work: Coroutine[None, None, T],
+                          undo: Callable[[T], Awaitable[None]] | None = None) -> T:
     """Run `work`, cancelling it with ClientDisconnect if the caller leaves.
 
     For use once the request body has been read. Work that finishes in spite of
     being cancelled is returned as usual, so that a slot it took is not lost.
+    If this call is itself cancelled it cannot return anything, so it passes
+    the result of finished work to `undo`.
     """
     task = asyncio.create_task(work)
     watcher = asyncio.create_task(_disconnected(request))
+    cancelled = None
     try:
         await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        watcher.cancel()
-        while not task.done():  # again if need be: a wait can swallow one cancellation
-            task.cancel()
+    except asyncio.CancelledError as e:
+        cancelled = e
+    watcher.cancel()
+    while not task.done():  # again if need be: a wait can swallow one cancellation
+        task.cancel()
+        try:
             await asyncio.wait({task}, timeout=1)
+        except asyncio.CancelledError as e:  # do not leave the work running
+            cancelled = e
+    if cancelled:
+        if undo and not task.cancelled() and task.exception() is None:
+            await undo(task.result())
+        raise cancelled
     if task.cancelled():
         raise ClientDisconnect
     return task.result()
@@ -462,7 +474,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         try:
             key = gw.authenticate(request)
             p = await gw.prepare(request, key, api)
-            wait = await while_connected(request, gw.admit(p))
+            wait = await while_connected(request, gw.admit(p),
+                                         undo=lambda _: gw.finish(p, None))
         except ApiError as e:
             gw.log_request(rid, p, key, e.status, None, None, 0, path=f"/v1/{api}")
             return e.response(rid)
@@ -494,7 +507,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
         try:
             # Until the backend answers; RelayResponse watches from then on.
-            upstream = await while_connected(request, gw.send(p))
+            upstream = await while_connected(request, gw.send(p),
+                                             undo=lambda answer: answer.aclose())
         except ApiError as e:
             await gw.finish(p, None)
             gw.log_request(rid, p, key, e.status, wait, None, 0)

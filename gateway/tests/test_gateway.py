@@ -854,3 +854,46 @@ async def test_body_that_can_never_fit_once_encoded_gets_413(make):
     r = await h.client.post(CHAT, content=raw, headers=h.auth(h.key()))
     assert r.status_code == 413 and r.json()["error"]["code"] == "request_too_large"
     assert "retry-after" not in r.headers and h.gw.memory.held == 0
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_request_cancelled_as_it_gets_its_turn_gives_it_back(
+        make, tmp_path, stream, cancels):
+    h = await make(lock_file=str(tmp_path / "lock"))
+    key = h.key()
+    for steps in range(30):  # cancel it at each point around being given the slot
+        await h.gw.scheduler.acquire("backend", 0, 1)
+        caller = Caller(h, CHAT, key, msg(stream=stream, delay=0.2))
+        await until(lambda: slot(h).waiting == 1)
+        h.gw.scheduler.release("backend")
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        for _ in range(cancels):
+            caller.task.cancel()
+            await asyncio.sleep(0)
+        await asyncio.wait({caller.task}, timeout=2)
+        assert caller.task.cancelled(), steps
+        assert (slot(h).running, h.gw.lock._holders, h.gw.memory.held) == (0, 0, 0), steps
+
+
+async def test_request_cancelled_as_the_backend_answers_closes_the_answer(h, monkeypatch):
+    closed = []
+
+    class Answer:
+        async def aclose(self):
+            closed.append(self)
+
+    async def answers_all_the_same(p):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return Answer()
+
+    monkeypatch.setattr(h.gw, "send", answers_all_the_same)
+    caller = Caller(h, CHAT, h.key(), msg(stream=True))
+    await until(lambda: slot(h).running == 1)
+    caller.task.cancel()
+    await asyncio.wait({caller.task}, timeout=2)
+    assert caller.task.cancelled() and len(closed) == 1
+    assert slot(h).running == 0 and h.gw.memory.held == 0
