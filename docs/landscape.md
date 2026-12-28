@@ -4,7 +4,9 @@ Checked on 2026-12-23. This page records what similar tools can do, so that
 homecooked-ai can borrow good conventions, say honestly how it differs, and
 avoid rebuilding what already exists. Every claim links to a source in
 [Sources](#sources). The figures for stars, releases and commits come from the
-GitHub API on the same day.
+GitHub API on the same day. Berth, vhotseat and LM Studio were added on
+2026-12-28, from sources read that day, and the statements about the lock file
+and about limits across backends were corrected.
 
 Main findings:
 
@@ -19,15 +21,19 @@ Main findings:
   no queue when the backend is busy.
 - **Backends already queue internally.** Ollama queues up to 512 requests and
   then returns 503. llama-server defers requests when all its slots are busy.
-  What homecooked-ai adds is one limit across several backends and other tools
-  on the machine, priority taken from the key, a wait limit, and a visible
-  status.
-- **Nothing found uses a host lock file** that other tools, such as a
-  benchmarking harness, can take.
+  What homecooked-ai adds is priority taken from the key, a wait limit, a
+  visible status, and a lock that other tools on the machine can take. It does
+  not hold the machine to one job across backends: each backend has its own
+  slots, and jobs running at the same time share the lock.
+- **Other tools let programs take turns on a GPU, and do more than our lock
+  file.** Berth and vhotseat both make room in GPU memory before the next
+  program loads; our lock only stops new jobs. No other gateway found holds a
+  lock file, set by the user, around each request.
 - **No tool found ships Tailscale Serve or Funnel as a front door.** kesor/ollama-proxy
   bundles Cloudflare Tunnel with one shared key, Harbor opens cloudflared
   tunnels, openziti/llm-gateway uses zrok, and llama-swap has its own Tailcat
-  transport.
+  transport. LM Studio's LM Link is built on Tailscale's mesh VPN, but links
+  only devices that run LM Studio.
 - **Correction to design.md:** Cloudflare's documented proxy read timeout is
   now 125 seconds, not about 100 seconds.
 
@@ -54,6 +60,9 @@ documentation or code we read; it does not prove the feature is absent.
 | [GPUStack](#gpustack) | yes | not documented | engines it runs (vLLM, SGLang, TensorRT-LLM, custom) | per-user keys from its UI | not documented | not documented |
 | [LocalAI](#localai) | yes | yes | models it runs itself | shared admin keys, or users and per-user keys (SQLite default, Postgres optional) | not documented | not documented |
 | [Open WebUI API](#open-webui-api) | partial: `/api/chat/completions`, not `/v1` | not documented | Ollama, OpenAI-compatible | per-user keys from account settings | not documented | not documented |
+| [Berth](#berth) | yes (gateway, in preview) | yes (`/v1/messages`) | engines it starts or finds; any OpenAI-compatible server by URL | one node key for every client | queues programs for the GPU by the engine's priority; a start that fails or is refused answers 503 | by GPU memory: one holder per card, or several that fit together |
+| [vhotseat](#vhotseat) | n/a (no gateway) | n/a | Strata and ComfyUI built in; others through a config entry or driver | n/a | LLM load refused with 503 while ComfyUI has work; ComfyUI waits for the LLM's answer | one workload at a time per GPU |
+| [LM Studio](#lm-studio) (itself) | yes | yes (`/v1/messages`) | itself; LM Studio on linked devices | none by default; named API tokens with permissions | queues beyond its parallel limit | "Max Concurrent Predictions", set per model, default 4 (llama.cpp engine) |
 | [NVIDIA NeMo Switchyard](#nvidia-nemo-switchyard) | yes (demo server only) | yes (demo server only) | whatever your gateway calls | not documented | n/a (library) | n/a |
 | [Tailscale Aperture](#tailscale-aperture) | yes | yes | hosted providers; self-hosted LLMs reachable on the tailnet | Tailscale identity, no API keys | not documented | not documented |
 | [Cloudflare AI Gateway](#cloudflare-ai-gateway) | yes | yes | hosted providers; custom providers with an HTTPS `base_url` | gateway tokens (per gateway or account) | not documented | not documented |
@@ -81,6 +90,9 @@ documentation or code we read; it does not prove the feature is absent.
 | GPUStack | not documented | not documented | not documented | yes | not documented | none | its own server | Apache-2.0 | 6,282; v2.3.1 2026-11-11; 2026-12-23 |
 | LocalAI | partial: per-model quotas | not documented | not documented | yes | not documented | none (P2P and distributed modes exist) | SQLite for users (Postgres + NATS for distributed mode) | MIT | 51,097; v5.3.0 2026-12-18; 2026-12-23 |
 | Open WebUI API | not documented | not documented | not documented | yes | not documented | none | its own user database | Open WebUI License (BSD-style plus branding clause) | 161,833; v0.14.3 2026-12-18; 2026-12-19 |
+| Berth | not documented | yes, 256 MiB, 413 (from code) | partial (ComfyUI workflows only) | yes: starts the engine that serves the model, aliases, peers | no log line for an answered request; optional `kv_snapshots` keep prompt tokens on disk | none (docs show `tailscale serve`) | none | Apache-2.0 | 323; v0.8.1 2026-12-27; 2026-12-28 |
+| vhotseat | n/a | n/a | n/a | n/a | n/a | none | none | MIT | 18; v0.2.0 2026-12-26; 2026-12-26 |
+| LM Studio | not documented | not documented | not documented | yes: loads the named model on request | `lms log stream` shows prompts and outputs; storage not documented | LM Link (preview), between devices running LM Studio | not documented | proprietary | n/a |
 | NVIDIA NeMo Switchyard | n/a | n/a | n/a | yes: chooses the model per request | not documented | none | none | Apache-2.0 | 3,926; v0.5.0 2026-12-18; 2026-12-22 |
 | Tailscale Aperture | partial: quotas and spending limits | not documented | not documented | yes | yes by default: full request and response bodies; retention configurable | Tailscale (it lives in your tailnet) | Tailscale service | proprietary | GA 2026-08-26 |
 | Cloudflare AI Gateway | partial: rate limits per provider, not per key | not documented | not documented | yes | not checked | Cloudflare (hosted) | Cloudflare account | proprietary | n/a |
@@ -237,6 +249,51 @@ documentation or code we read; it does not prove the feature is absent.
 - **Gaps:** the path is `/api/...`, not `/v1`. Keys belong to UI user accounts.
   The licence has a branding clause. It is an application, not a gateway.
 
+### Berth
+
+- **What it is for:** making the GPU programs on one machine take turns: model
+  servers, ComfyUI, games, renders and training. Each takes a lease. Berth
+  queues them by priority and grants the next lease only after the GPU driver
+  reports the memory free. Linux with NVIDIA is supported; the project calls
+  itself beta.
+- **What it does that our lock file does not:** it asks the program holding the
+  GPU to finish, then waits until its memory is free. Our lock leaves the model
+  loaded.
+- **Gaps against our design:** its gateway is a preview with one node key for
+  every client; a key per device is on its roadmap. Priority belongs to the
+  engine, not the caller. No per-key rate limit is documented. It listens on
+  loopback and bundles no front door.
+- **Fit:** the better choice when games, ComfyUI or training share the GPU with
+  a model server.
+
+### vhotseat
+
+- **What it is for:** making Strata (an LLM server) and ComfyUI take turns on
+  GPU memory and RAM. It unloads one before the other loads, and never
+  interrupts running work. Other programs join through a config entry or a
+  small driver, and `vhotseat hold NAME -- COMMAND` keeps the GPU for one
+  command. Linux with NVIDIA; Windows is experimental.
+- **How it compares with our lock file:** it also uses `flock`, on its own lock
+  file for each GPU, but a program normally takes it through the `vhotseat`
+  command, which makes room first.
+- **Gaps against our design:** it is not a gateway: no caller keys, limits or
+  front door. For a server reached only over HTTP, such as Ollama, its docs
+  explain how to build a proxy but it does not ship one.
+
+### LM Studio
+
+- **What it is for:** a desktop app, and a service without a window (`llmster`),
+  that downloads, runs and serves local models.
+- **Access:** API requests need no authentication by default. When it is turned
+  on, each API token has a name and permissions. LM Link, in preview, lets a
+  person's other devices use the models over an encrypted connection built on
+  Tailscale. It opens no ports to the internet.
+- **Gaps against our design:** no limit or priority per token is documented. LM
+  Link joins only devices that run LM Studio, so it does not serve other
+  callers. It is proprietary.
+- **Fit:** it can be one of homecooked-ai's backends, or replace it for someone
+  whose devices all run LM Studio.
+
 ### NVIDIA NeMo Switchyard
 
 - **What it is for:** a library (`libsy`) that chooses a model for each agent
@@ -314,27 +371,35 @@ documentation or code we read; it does not prove the feature is absent.
 
 Each point is checked against the matrix above.
 
-1. **A host lock file around each job.** Other tools on the machine, such as a
-   benchmarking harness, can take the hardware with `flock`. None of the tools
-   reviewed has this.
+1. **A gateway that holds a host lock file, chosen by the user, around each
+   job.** Other tools on the machine, such as a benchmarking harness, can stop
+   new jobs with a plain `flock`. This is a small difference: the lock does not
+   unload models or free GPU memory (Ollama keeps a model loaded for 5 minutes
+   by default), and Berth and vhotseat, which are built to share a GPU, make
+   room in its memory as well.
 2. **A wait queue with key-bound priority and a wait limit, in front of any
    OpenAI-compatible backend it does not launch.** ollama-queue-proxy does this
    for Ollama only. ollamaMQ queues by an unverified header. llama-swap,
-   LiteLLM and Olla reject with 429 or do not queue.
-3. **One concurrency budget across several backends.** Ollama and llama-server
-   each queue their own requests. A gateway is needed to hold the machine to
-   one job across both, and to show queue state at `/status`.
-4. **Tailscale Serve or Funnel, or Cloudflare Tunnel, chosen in `.env` as
+   LiteLLM and Olla reject with 429 or do not queue. Berth queues programs for
+   the GPU by the engine's priority, not the caller's.
+3. **Tailscale Serve or Funnel, or Cloudflare Tunnel, chosen in `.env` as
    Compose profiles of the same project.** kesor/ollama-proxy bundles
    Cloudflare only, with one key. Harbor opens cloudflared tunnels. llm-gateway
-   uses zrok. llama-swap uses Tailcat. None offers Tailscale.
-5. **Async jobs for chat completions (`/v1/jobs`), for long jobs behind short
+   uses zrok. llama-swap uses Tailcat. None of these offers Tailscale Serve or
+   Funnel. LM Link uses Tailscale's mesh VPN, but only between devices running
+   LM Studio.
+4. **Async jobs for chat completions (`/v1/jobs`), for long jobs behind short
    proxy timeouts.** llama-swap has async only for `/v1/videos`. We found no
    other gateway reviewed with a submit-and-poll chat API. LiteLLM batch APIs
    were not checked.
-6. **A stated guarantee that logs never hold prompts, images or outputs.**
+5. **A stated guarantee that logs never hold prompts, images or outputs.**
    llama-swap captures bodies by default, Aperture captures them by default,
    and LiteLLM sends messages to callbacks unless told not to.
+
+Not something homecooked-ai does: hold the machine to one job across several
+backends. Each backend has its own slots, so Ollama and llama-server can each
+run a job at once. The limits that cover all backends together are on waiting
+jobs, on request bodies held in memory, and on each key's requests per minute.
 
 Not unique, so do not claim it on its own: hashed per-caller keys without a
 database (llama-swap, llm-gateway), per-key model limits (llama-swap,
@@ -348,6 +413,8 @@ point, or mention it only as part of the combination.
   routing, OpenRouter.
 - **Launching, swapping and unloading model servers:** llama-swap, Paddler,
   GPUStack, LocalAI, Harbor.
+- **Sharing GPU memory between model servers and other programs:** Berth,
+  vhotseat.
 - **Load balancing and failover across many hosts:** Olla, ollama-queue-proxy,
   ollamaMQ, llama-swap peers.
 - **Budgets, spend tracking, users and web UIs:** LiteLLM, ModelGate, Aperture,
@@ -432,9 +499,10 @@ Front-door facts for the docs:
 
 ## Sources
 
-All sources were checked on 2026-12-23. GitHub metadata (stars, licence, last
-push, latest release, last commit) comes from `api.github.com/repos/<owner>/<repo>`,
-`/releases/latest` and `/commits?per_page=1`.
+All sources were checked on 2026-12-23, except those marked 2026-12-28. GitHub
+metadata (stars, licence, last push, latest release, last commit) comes from
+`api.github.com/repos/<owner>/<repo>`, `/releases/latest` and
+`/commits?per_page=1`.
 
 llama-swap
 - README: https://github.com/mostlygeek/llama-swap/blob/main/README.md
@@ -500,6 +568,30 @@ Open WebUI
 - API keys: https://docs.openwebui.com/features/authentication-access/api-keys/
 - Licence: https://github.com/open-webui/open-webui/blob/main/LICENSE
 
+Berth (read on 2026-12-28)
+- README (leases, memory check, platforms, status): https://github.com/T-Crypt/berth/blob/main/README.md
+- Gateway (node key, routes, queue position, peers, logs): https://github.com/T-Crypt/berth/blob/main/docs/gateway.md
+- Leasing (sharing a card, measured release): https://github.com/T-Crypt/berth/blob/main/docs/leasing.md
+- Roadmap (a key per device): https://github.com/T-Crypt/berth/blob/main/docs/roadmap.md
+- Request body limit (`maxRequestBody`): https://github.com/T-Crypt/berth/blob/main/internal/gateway/gateway.go
+
+vhotseat (read on 2026-12-28)
+- README: https://github.com/wandermyz/vhotseat/blob/main/README.md
+- Reference (`hold`, gates, lock location): https://github.com/wandermyz/vhotseat/blob/main/docs/reference.md
+- Lock (`flock`, one per GPU): https://github.com/wandermyz/vhotseat/blob/main/src/vhotseat/lock.py
+- Proxy guide (no proxy shipped): https://github.com/wandermyz/vhotseat/blob/main/docs/guides/proxy-gate.md
+
+LM Studio (read on 2026-12-28)
+- API tokens (off by default, names, permissions): https://lmstudio.ai/docs/developer/core/authentication
+- LM Link (preview, Tailscale, linked devices): https://lmstudio.ai/link
+- LM Link and the local API: https://lmstudio.ai/docs/developer/core/lmlink
+- Parallel requests (default 4): https://lmstudio.ai/docs/app/advanced/parallel-requests
+- Loading on request: https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict
+- OpenAI-compatible API: https://lmstudio.ai/docs/developer/openai-compat
+- Anthropic-compatible API: https://lmstudio.ai/docs/developer/anthropic-compat
+- Log stream: https://lmstudio.ai/docs/cli/serve/log-stream
+- Terms: https://lmstudio.ai/app-terms
+
 NVIDIA NeMo Switchyard
 - README (components and stability, gateways, OpenRouter): https://github.com/NVIDIA-NeMo/Switchyard/blob/main/README.md
 
@@ -522,6 +614,7 @@ tsnet proxies
 Backends
 - Ollama authentication: https://docs.ollama.com/api/authentication.md
 - Ollama FAQ (OLLAMA_MAX_QUEUE, OLLAMA_NUM_PARALLEL, bind address, proxies): https://docs.ollama.com/faq
+- Ollama FAQ, read on 2026-12-28 (models stay loaded for 5 minutes by default; `ollama stop`): https://docs.ollama.com/faq
 - Ollama Anthropic compatibility: https://docs.ollama.com/api/anthropic-compatibility
 - llama-server README (`--api-key`, `--api-key-file`, `--parallel`, `requests_deferred`, Anthropic API): https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
 - vLLM security (`--api-key` scope, reverse proxy advice): https://docs.vllm.ai/en/latest/usage/security/

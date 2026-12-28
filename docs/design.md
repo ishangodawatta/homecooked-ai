@@ -26,13 +26,16 @@ Setup is one command; any OpenAI SDK works by changing `base_url`.
 
 No single part is new; the combination is (see docs/landscape.md):
 
-1. One queue, with priority taken from the caller's key and a wait limit, in
-   front of backends it does not launch, across Ollama and llama-server alike.
+1. A wait queue, with priority taken from the caller's key and a wait limit, in
+   front of backends it does not launch, Ollama and llama-server alike. Each
+   backend has its own slots, so two backends can each run a job at once.
    Others reject with 429 when busy (llama-swap, LiteLLM) or queue for Ollama
    only (ollama-queue-proxy).
 2. An optional lock file held around each job (`flock`), so other tools on the
-   machine (for example a benchmarking harness) can take the hardware for a
-   while. Not found elsewhere.
+   machine (for example a benchmarking harness) can stop new jobs for a while.
+   It does not unload models or free GPU memory. Berth and vhotseat also let
+   programs take turns on a GPU, and do make room in its memory; neither has a
+   key per caller.
 3. The front door (Tailscale Serve or Funnel, or a Cloudflare Tunnel) ships in
    the same Compose project, chosen in `.env`. Only Cloudflare-only or zrok
    bundles were found elsewhere.
@@ -87,7 +90,8 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 - Concurrency per backend, default 1. Maximum queue length and maximum wait are
   configurable. Priority comes from the key.
 - If `LOCK_FILE` is set, each job holds `flock` on it while it runs. A job waits
-  while someone else holds it.
+  while someone else holds it. Jobs running at the same time share the lock, so
+  it does not limit how many run. It does not unload models or free GPU memory.
 - Streaming jobs hold their slot until the stream ends.
 - Jobs submitted through `/v1/jobs` have the same wait limit as live requests
   (`MAX_WAIT_SECONDS`).
