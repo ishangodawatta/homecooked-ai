@@ -134,6 +134,8 @@ async def test_streamed_token_counts_are_logged(h, path, stream, size):
     b'data: {"usage": {"prompt_tokens": ' + b"[" * 100_000 + b"\n\n",
     b'data: {"usage": {"prompt_tokens": "SECRET", "completion_tokens": null}}\n\n',
     b'data: ["usage", {"usage": {}}]\n\n',
+    b'data: {"usage": {"prompt_tokens": ' + b"9" * 4000 + b', "completion_tokens": -1}}\n\n',
+    b'data: {"usage": {"prompt_tokens": 1000000000001, "completion_tokens": true}}\n\n',
     b"\xff\xfe not text",
 ])
 async def test_streams_without_usable_token_counts_are_relayed(h, stream):

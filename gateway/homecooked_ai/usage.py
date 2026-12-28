@@ -9,6 +9,9 @@ import re
 # like any other, but not read.
 MAX_EVENT = 1024 * 1024
 
+# Largest count believed, so that no backend can write a long number to the log.
+MAX_COUNT = 10**12
+
 # Before parsing: most events have no "usage", or a null one.
 _HAS_USAGE = re.compile(rb'"usage"\s*:\s*\{')
 
@@ -18,7 +21,7 @@ Counts = tuple[int | None, int | None]
 def token_counts(text: bytes) -> Counts:
     """Tokens in and out from a JSON reply or stream event; None if not given.
 
-    Only whole numbers are returned, so nothing else a backend puts there can
+    Only whole numbers from 0 to MAX_COUNT are returned, so nothing else a backend puts there can
     reach the log.
     """
     try:
@@ -34,7 +37,8 @@ def token_counts(text: bytes) -> Counts:
         return None, None
 
     def count(*names: str) -> int | None:
-        return next((usage[n] for n in names if type(usage.get(n)) is int), None)
+        return next((usage[n] for n in names
+                     if type(usage.get(n)) is int and 0 <= usage[n] <= MAX_COUNT), None)
 
     # Chat Completions names, then the Responses API's.
     return count("prompt_tokens", "input_tokens"), count("completion_tokens", "output_tokens")
