@@ -68,8 +68,11 @@ def docker(*args: str) -> str:
 class Gateway:
     """A gateway container with its own port, keys and lock file."""
 
-    def __init__(self, image: str, labels: list[str], lock: bool = False, **env: object):
+    def __init__(self, image: str, labels: list[str], lock: bool = False,
+                 one_use_keys: int = 0, **env: object):
+        """`one_use_keys` adds keys "one-use-0", ... of one request a minute."""
         self.image, self.labels, self.lock, self.env = image, labels, lock, env
+        self.one_use_keys = one_use_keys
         self.port, self.stub_port = free_port(), free_port()
         self.name = f"gateway-test-{secrets.token_hex(4)}"
         self.id = ""
@@ -89,7 +92,8 @@ class Gateway:
         self.lock_path = state / "lock"
         self.lock_path.touch()
         entries = []
-        for name, models, rpm in (("main", ["*"], 0), ("limited", [MODEL], 10)):
+        one_use = [(f"one-use-{i}", ["*"], 1) for i in range(self.one_use_keys)]
+        for name, models, rpm in [("main", ["*"], 0), ("limited", [MODEL], 10), *one_use]:
             key = self.keys[name] = "hck_" + secrets.token_urlsafe(32)
             entries.append({"name": name, "sha256": hashlib.sha256(key.encode()).hexdigest(),
                             "models": models, "rpm": rpm, "priority": 0})
@@ -227,8 +231,9 @@ class Stub:
             writer.close()
 
 
-def request_head(method: str, path: str, key: str | None, length: int) -> bytes:
-    lines = [f"{method} {path} HTTP/1.1", f"Host: {HOST}", "Connection: close",
+def request_head(method: str, path: str, key: str | None, length: int,
+                 connection: str = "close") -> bytes:
+    lines = [f"{method} {path} HTTP/1.1", f"Host: {HOST}", f"Connection: {connection}",
              "Content-Type: application/json", f"Content-Length: {length}"]
     if key:
         lines.append(f"Authorization: Bearer {key}")
@@ -244,20 +249,26 @@ def chat_body(model: str = MODEL, size: int = 0, text: str = "") -> bytes:
 
 
 async def call(port: int, key: str | None, body: bytes = b"", method: str = "POST",
-               path: str = "/v1/chat/completions", timeout: float = 30) -> tuple[int, dict, dict]:
-    """One request. Returns status, headers (lower case) and the JSON body."""
+               path: str = "/v1/chat/completions", timeout: float = 30,
+               connection: str = "close", rate: float = 0) -> tuple[int, dict, dict]:
+    """One request, sent whole before the answer is read. Returns status,
+    headers (lower case) and the JSON body. `rate` limits the upload, in bytes
+    a second."""
     async def go() -> tuple[int, dict, dict]:
         reader, writer = await asyncio.open_connection(HOST, port)
         try:
-            writer.write(request_head(method, path, key, len(body)))
+            writer.write(request_head(method, path, key, len(body), connection))
             view = memoryview(body)
             for at in range(0, len(body), 65536):  # small pieces, so ours stays small
                 writer.write(view[at:at + 65536])
                 await writer.drain()
+                if rate:
+                    await asyncio.sleep(65536 / rate)
             head = (await reader.readuntil(b"\r\n\r\n")).decode("latin-1").split("\r\n")
             headers = {k.lower(): v.strip() for k, _, v in
                        (line.partition(":") for line in head[1:] if line)}
-            return int(head[0].split()[1]), headers, json.loads(await reader.read())
+            answer = await reader.readexactly(int(headers["content-length"]))
+            return int(head[0].split()[1]), headers, json.loads(answer)
         finally:
             writer.close()
     return await asyncio.wait_for(go(), timeout)

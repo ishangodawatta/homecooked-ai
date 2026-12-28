@@ -77,7 +77,9 @@ built to match it. This file adds only what the README does not say.
   dev tools included; in-process fake backend, no network).
 - Container tests, Linux only: `tests/gateway_exposure_test.py` (unwanted
   traffic, about 80 s) and `tests/gateway_lock_test.py` (`LOCK_FILE` between
-  host and container, and callers that disconnect, about 25 s). They need an existing
+  host and container, and callers that disconnect, about 25 s) and
+  `tests/gateway_refusal_test.py` (whether refused callers can read the answer;
+  needs curl). They need an existing
   `homecooked-ai-gateway:local` image built from the same checkout, and use
   their own container, port, keys and lock file with a stub backend. Never
   point them at a running gateway or a lock file in use.
