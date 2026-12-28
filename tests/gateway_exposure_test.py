@@ -5,7 +5,8 @@ Starts a temporary gateway container and a stub model server, then sends:
   1. 200 calls without a key, each declaring a 20 MiB body;
   2. 200 connections that send half a request and stop, held for 60 s;
   3. calls with a key limited to one model and 10 requests a minute;
-  4. 40 calls at once with a valid key and 20 MiB bodies.
+  4. 40 calls at once with a valid key and 20 MiB bodies. Memory is judged once
+     each is running, queued or refused.
 /health must answer within 1 s throughout.
 
 Memory is the resident memory of the gateway process (VmRSS, VmHWM).
@@ -97,15 +98,16 @@ async def limited_key(gw: Gateway, report: Report) -> None:
 
 async def large_bodies(gw: Gateway, stub: Stub, report: Report) -> None:
     """The stub holds its answer until every upload is running, queued or
-    refused, so that all the bodies the gateway keeps are in memory at once."""
+    refused, so that all the bodies the gateway keeps are in memory at once.
+    How many it keeps is for the gateway to decide; each it keeps must end in 200."""
     body = chat_body(size=BODY)
     assert len(body) == BODY
     before, _ = gw.memory_mib()
-    refused = UPLOADS - MAX_QUEUE - 1  # one runs and MAX_QUEUE wait
     stub.gate.clear()
     with HealthProber(gw.port) as prober:
         tasks = [asyncio.create_task(call(gw.port, gw.keys["main"], body, timeout=90))
                  for _ in range(UPLOADS)]
+        ran = queued = refused = 0
         settled = False
         for _ in range(200):
             await asyncio.sleep(0.2)
@@ -116,8 +118,9 @@ async def large_bodies(gw: Gateway, stub: Stub, report: Report) -> None:
                 if not gw.state()["Running"]:
                     break
                 continue
-            if (sum(t.done() for t in tasks) == refused
-                    and status["queue"]["length"] == MAX_QUEUE):
+            ran, queued = status["backends"][0]["running"], status["queue"]["length"]
+            refused = sum(t.done() for t in tasks)  # nothing kept can finish yet
+            if ran + queued + refused == UPLOADS:
                 settled = True
                 break
         _, held = gw.memory_mib()
@@ -128,13 +131,23 @@ async def large_bodies(gw: Gateway, stub: Stub, report: Report) -> None:
     results = Counter(f"{r[0]} {error_code(r[2]) or 'ok'}" if isinstance(r, tuple)
                       else type(r).__name__ for r in got)
     print(f"INFO large bodies: {dict(results)}; {before:.0f} MiB before, {held:.0f} MiB peak "
-          f"with the queue full, {peak:.0f} MiB peak overall")
+          f"once settled, {peak:.0f} MiB peak overall")
     report.check(peak < 1024, "large bodies: memory stays below 1 GiB",
                  "killed at the memory cap" if state["OOMKilled"] else f"{peak:.0f} MiB at peak")
     prober.report(report, "large bodies")
-    if state["Running"] and not settled:
-        raise CannotRun("large bodies: the queue never filled, so the memory figure "
-                        "does not cover the case it is meant to")
+    report.check(state["Running"], "large bodies: the gateway is still running afterwards")
+    if not settled:
+        if state["Running"]:
+            raise CannotRun("large bodies: some uploads were never running, queued or refused, "
+                            "so the memory figure does not cover the case it is meant to")
+        return
+    print(f"INFO large bodies: {ran} ran at once, {queued} queued, {refused} refused")
+    completed = sum(isinstance(r, tuple) and r[0] == 200 for r in got)
+    report.check(completed == ran + queued > 0, "large bodies: every upload it kept ends in 200",
+                 f"{completed} of {ran + queued}")
+    dropped = sum(not isinstance(r, tuple) for r in got)
+    if dropped:
+        print(f"FINDING large bodies: {dropped} callers saw a dropped connection, not an answer")
 
 
 async def main(gw: Gateway, report: Report) -> None:
