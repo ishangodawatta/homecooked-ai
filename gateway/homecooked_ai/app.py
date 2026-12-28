@@ -248,7 +248,6 @@ class Gateway:
         if not key.allows(model):
             raise ApiError(403, "permission_error", "model_not_allowed",
                            f"Model '{model}' is not allowed for this key.", "model")
-        self.rate_limit(key)
         body["model"] = resolved.backend_model
         recipe = resolved.recipe
         if recipe and api == RESPONSES:
@@ -272,6 +271,12 @@ class Gateway:
                 body["response_format"] = {"type": "json_schema", "json_schema": {
                     "name": recipe.name, "schema": recipe.schema, "strict": True}}
         out = json.dumps(body).encode()
+        # Encoding can make it several times larger: 2 bytes of UTF-8 become 6.
+        if len(out) > self.memory.limit:  # no use in trying again
+            raise ApiError(413, "invalid_request_error", "request_too_large",
+                           "Request body is larger than the gateway can hold once encoded.")
+        self.check_room(len(out) - share.size)
+        self.rate_limit(key)
         share.resize(len(out))
         return Prepared(key, model, resolved, out, share, len(raw), bool(body.get("stream")), api)
 

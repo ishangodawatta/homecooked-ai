@@ -113,11 +113,11 @@ class BodyShare:
 
     def __init__(self, memory: BodyMemory):
         self._memory = memory
-        self._size = 0
+        self.size = 0
 
     def resize(self, size: int) -> None:
-        self._memory.held += size - self._size
-        self._size = size
+        self._memory.held += size - self.size
+        self.size = size
 
     def release(self) -> None:
         self.resize(0)

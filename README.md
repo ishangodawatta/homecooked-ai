@@ -725,7 +725,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 404 | `invalid_request_error` | `job_not_found` | Unknown, expired or another key's job. | no |
 | 404 | `invalid_request_error` | `not_found` | Unknown path. | no |
 | 408 | `invalid_request_error` | `upload_timeout` | The request body stopped arriving for 30 seconds, or took more than 5 minutes. | no |
-| 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`. | no |
+| 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`, or than `MAX_HELD_MB` once encoded for the model server. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
 | 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
@@ -793,6 +793,14 @@ uploads at once cannot use up the machine's memory. In all three cases the
 gateway reads the rest of the body and drops it before it answers, so that the
 caller can read the 429 or 503. It gives up after 30 seconds or `MAX_BODY_MB`,
 and a caller still sending then may see a reset connection.
+
+A body counts at the size it is sent to the model server, once it has all
+arrived. That can be several times what the caller sent, as text outside ASCII
+becomes `\u` escapes and numbers such as `9E15` are written out. If the larger
+size does not fit at that moment, the caller gets the same 503. If it is over
+`MAX_HELD_MB` by itself, it can never fit and the caller gets 413. This
+cannot happen with the defaults, only when `MAX_HELD_MB` is set close to
+`MAX_BODY_MB`.
 
 A body that is still arriving counts towards `MAX_HELD_MB`, so a caller that
 stalls, such as a laptop that goes to sleep, must not hold its part for ever.

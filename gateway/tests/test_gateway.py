@@ -827,3 +827,30 @@ async def test_slow_upload_is_told_why_and_a_steady_one_is_served(h, monkeypatch
 
     r = await h.client.post(CHAT, content=steady(), headers=h.auth(key))
     assert r.status_code == 200
+
+
+@pytest.mark.parametrize("pad", ['"' + "\u00e9" * 200_000 + '"',
+                                 "[" + ",".join(["9E15"] * 80_000) + "]"])
+async def test_body_that_grows_when_encoded_must_fit_too(make, pad):
+    h = await make(max_body_mb=1, max_held_mb=2)
+    key, once = h.key(), h.key("once", rpm=1)
+    raw = ('{"model": "m1", "pad": ' + pad + "}").encode()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB - 3000)))
+    await until(lambda: h.backend.running == 1)
+    before = h.gw.memory.held
+    assert before + len(raw) < 2 * MIB  # it fits as sent, but not as encoded
+    r = await h.client.post(CHAT, content=raw, headers=h.auth(once))
+    assert r.status_code == 503 and r.json()["error"]["code"] == "queue_full"
+    assert "retry-after" in r.headers and h.gw.memory.held == before
+    await asyncio.wait_for(first.task, 2)
+    # The refusal did not use up the rate, and the backend gets the same content.
+    assert (await h.client.post(CHAT, content=raw, headers=h.auth(once))).status_code == 200
+    assert h.backend.received[-1]["pad"] == json.loads(pad) and h.gw.memory.held == 0
+
+
+async def test_body_that_can_never_fit_once_encoded_gets_413(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    raw = ('{"model": "m1", "pad": "' + "\u00e9" * 200_000 + '"}').encode()
+    r = await h.client.post(CHAT, content=raw, headers=h.auth(h.key()))
+    assert r.status_code == 413 and r.json()["error"]["code"] == "request_too_large"
+    assert "retry-after" not in r.headers and h.gw.memory.held == 0
