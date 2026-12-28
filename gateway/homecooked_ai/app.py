@@ -28,6 +28,10 @@ from .settings import Settings
 
 T = TypeVar("T")
 
+# Longest an upload may pause, and longest it may take in all. Until it ends it
+# holds memory that other callers then cannot have.
+UPLOAD_IDLE_SECONDS = 30
+UPLOAD_SECONDS = 300
 # Longest the gateway goes on reading the body of a request it has refused.
 DISCARD_SECONDS = 30
 
@@ -47,6 +51,8 @@ class ApiError(Exception):
         headers = {"X-Request-Id": request_id}
         if self.retry_after is not None:
             headers["Retry-After"] = str(self.retry_after)
+        if self.status == 408:  # the rest of the body is still to come
+            headers["Connection"] = "close"
         return JSONResponse(self.body(), status_code=self.status, headers=headers)
 
 
@@ -157,17 +163,25 @@ class Gateway:
                                f"Request body is larger than {self.settings.max_body_mb} MiB.")
             self.check_room(int(declared))
         chunks, size = [], 0
+        now = asyncio.get_running_loop().time
+        end = now() + UPLOAD_SECONDS
         try:
-            async for chunk in stream:
-                size += len(chunk)
-                if size > limit:
-                    raise ApiError(413, "invalid_request_error", "request_too_large",
-                                   f"Request body is larger than {self.settings.max_body_mb} MiB.")
-                # Only what has arrived counts, so a stalled upload reserves nothing.
-                self.check_room(len(chunk))
-                share.resize(size)
-                chunks.append(chunk)
+            async with asyncio.timeout_at(min(end, now() + UPLOAD_IDLE_SECONDS)) as patience:
+                async for chunk in stream:
+                    size += len(chunk)
+                    if size > limit:
+                        raise ApiError(
+                            413, "invalid_request_error", "request_too_large",
+                            f"Request body is larger than {self.settings.max_body_mb} MiB.")
+                    # Only what has arrived counts, not what the caller declared.
+                    self.check_room(len(chunk))
+                    share.resize(size)
+                    chunks.append(chunk)
+                    patience.reschedule(min(end, now() + UPLOAD_IDLE_SECONDS))
             return b"".join(chunks)
+        except TimeoutError:
+            raise ApiError(408, "invalid_request_error", "upload_timeout",
+                           "The request body took too long to arrive.") from None
         finally:
             chunks.clear()  # an exception's traceback would keep them alive
 
@@ -209,7 +223,7 @@ class Gateway:
                 raw = await self.read_body(request, stream, share)
             except ApiError as e:
                 share.release()
-                if e.status != 413:  # its body may be of any size
+                if e.status not in (408, 413):  # too slow, or of any size
                     await self.discard(stream)
                 raise
             return await self.prepare_body(raw, key, api, share)
@@ -582,6 +596,7 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
     async def submit_job(request: Request) -> Response:
         rid = _rid()
+        key = p = None
         expire_jobs()
         try:
             key = gw.authenticate(request)
@@ -595,8 +610,10 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
                 p.share.release()
                 raise
         except ApiError as e:
+            gw.log_request(rid, p, key, e.status, None, None, 0, path="/v1/jobs")
             return e.response(rid)
         except ClientDisconnect:  # before the whole job had arrived
+            gw.log_request(rid, p, key, 499, None, None, 0, path="/v1/jobs")
             return Response(status_code=499)
         job = Job("job_" + secrets.token_urlsafe(12), key.name, p.model, int(time.time()))
         gw.jobs[job.id] = job

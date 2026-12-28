@@ -724,6 +724,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 404 | `invalid_request_error` | `model_not_found` | No backend offers this model. | no |
 | 404 | `invalid_request_error` | `job_not_found` | Unknown, expired or another key's job. | no |
 | 404 | `invalid_request_error` | `not_found` | Unknown path. | no |
+| 408 | `invalid_request_error` | `upload_timeout` | The request body stopped arriving for 30 seconds, or took more than 5 minutes. | no |
 | 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
@@ -776,6 +777,7 @@ shares one lock.
 |---|---|---|
 | Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
 | Request body size | `MAX_BODY_MB` | 413 |
+| Time for the request body to arrive | fixed: 5 minutes, and 30 seconds without any of it | 408 `upload_timeout` |
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
 | Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
@@ -791,6 +793,12 @@ uploads at once cannot use up the machine's memory. In all three cases the
 gateway reads the rest of the body and drops it before it answers, so that the
 caller can read the 429 or 503. It gives up after 30 seconds or `MAX_BODY_MB`,
 and a caller still sending then may see a reset connection.
+
+A body that is still arriving counts towards `MAX_HELD_MB`, so a caller that
+stalls, such as a laptop that goes to sleep, must not hold its part for ever.
+After 30 seconds without data, or 5 minutes in all, the gateway drops the body,
+answers 408 and closes the connection. A 20 MiB body needs about 0.6 Mbit/s to
+arrive in time.
 
 With large bodies, `MAX_HELD_MB` is reached before `MAX_QUEUE`: with the
 defaults, 12 jobs of 20 MiB fit. The gateway uses more memory than

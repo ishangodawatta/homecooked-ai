@@ -776,3 +776,54 @@ def test_held_limit_must_fit_one_body(monkeypatch):
         Settings.from_env()
     monkeypatch.setenv("MAX_HELD_MB", "300")
     assert Settings.from_env().max_held_mb == 300
+
+
+class Trickler(Caller):
+    """Once its messages are sent, it goes on sending one byte at a time."""
+
+    async def _receive(self) -> dict:
+        if self._messages:
+            return self._messages.pop()
+        await asyncio.sleep(0.02)
+        return {"type": "http.request", "body": b" ", "more_body": True}
+
+
+@pytest.mark.parametrize("path", [CHAT, "/v1/jobs"])
+@pytest.mark.parametrize("sender, idle, overall", [(Caller, 0.3, 30), (Trickler, 30, 0.3)])
+async def test_upload_that_does_not_end_gives_up_its_share(
+        make, monkeypatch, path, sender, idle, overall):
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_IDLE_SECONDS", idle, raising=False)
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_SECONDS", overall, raising=False)
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    slow = sender(h, path, key, msg())
+    send_in_pieces(slow, h, 1023, last=False)
+    await until(lambda: h.gw.memory.held >= 1023 * 1024)
+    other = msg(pad="x" * 2000)
+    assert (await h.client.post(CHAT, json=other, headers=h.auth(key))).status_code == 503
+    await asyncio.wait_for(slow.task, 2)
+    assert slow.status == 408 and h.gw.memory.held == 0
+    assert f"path={path}" in h.log_lines[-1] and "status=408" in h.log_lines[-1]
+    assert (await h.client.post(CHAT, json=other, headers=h.auth(key))).status_code == 200
+
+
+async def test_slow_upload_is_told_why_and_a_steady_one_is_served(h, monkeypatch):
+    monkeypatch.setattr("homecooked_ai.app.UPLOAD_IDLE_SECONDS", 0.2, raising=False)
+    key = h.key()
+
+    async def stalled():
+        yield b'{"model": '
+        await asyncio.sleep(1)
+        yield b'"m1"}'
+
+    r = await h.client.post(CHAT, content=stalled(), headers=h.auth(key))
+    assert r.status_code == 408 and r.json()["error"]["code"] == "upload_timeout"
+    assert r.headers["connection"] == "close"  # the rest of the body is not read
+
+    async def steady():  # longer than the idle limit in all, but never idle for so long
+        for byte in json.dumps(msg()).encode().split(b" "):
+            yield byte
+            await asyncio.sleep(0.05)
+
+    r = await h.client.post(CHAT, content=steady(), headers=h.auth(key))
+    assert r.status_code == 200
