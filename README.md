@@ -428,6 +428,19 @@ Setup then:
 | Logs | `state/gateway.log` | `journalctl --user -u homecooked-ai` |
 | Stop | `launchctl bootout gui/$(id -u)/ai.homecooked.gateway` | `systemctl --user disable --now homecooked-ai` |
 
+On macOS nothing trims `state/gateway.log`. It grows by 200 to 300 bytes per
+[logged request](#logs), so about 250 MB per million. When it is too large,
+empty it in place, from the checkout; the gateway can keep running:
+
+```sh
+: > state/gateway.log
+```
+
+Do not move or delete the file instead: the gateway would go on writing to the
+old one until it restarts. `LOG_LEVEL=warning` in `.env`, then `./setup`, stops
+the request lines altogether, including those of refused calls. On Linux the
+journal limits its own size.
+
 On Linux a user service stops when you log out. Setup warns if so; to keep
 the gateway running, run `sudo loginctl enable-linger $USER` once.
 
@@ -482,7 +495,7 @@ tell them apart.
 | `state/keys.json` | no | Caller keys as hashes. Mode 600. |
 | `state/tailscale/` | no | Tailscale node state and the generated `serve.json`. |
 | `state/venv/` | no | [Without Docker](#without-docker): the installed gateway. |
-| `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. |
+| `state/gateway.log` | no | Without Docker, on macOS: the gateway's log. It grows until you [empty it](#without-docker). |
 | `gateway/uv.lock` | yes | Exact dependency versions for the installs without Docker. |
 | `secrets/ts-authkey`, `secrets/cf-tunnel-token` | no | Front-door credentials. Mode 600. Passed to containers as Compose secrets, not environment variables. |
 

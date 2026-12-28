@@ -454,6 +454,11 @@ check "no-docker macOS start: setup exits 0" [ $? -eq 0 ]
 PLIST="$d.home/Library/LaunchAgents/ai.homecooked.gateway.plist"
 check "no-docker macOS start: plist written" [ -f "$PLIST" ]
 check "no-docker macOS start: plist passes the .env" grep -qF "<string>$d/.env</string>" "$PLIST"
+# The README says how to empty this file; keep the two in step.
+check "no-docker macOS start: logs go to the file the README empties" sh -c '
+  grep -qF "<key>StandardOutPath</key><string>$1/state/gateway.log</string>" "$2" &&
+  grep -qF "<key>StandardErrorPath</key><string>$1/state/gateway.log</string>" "$2" &&
+  grep -qxF ": > state/gateway.log" "$1/README.md"' _ "$d" "$PLIST"
 check "no-docker macOS start: agent loaded" called "launchctl bootstrap gui/"
 check "no-docker macOS: no warning about the Docker VM and locks" sh -c '! printf "%s" "$1" | grep -q "does not pass file locks"' _ "$OUT"
 if command -v plutil >/dev/null 2>&1; then
