@@ -197,20 +197,32 @@ async def leaves_the_lock(gw: Gateway, stub: Stub, report: Report) -> None:
 
 
 async def leaves_while_running(gw: Gateway, stub: Stub, report: Report) -> None:
-    seen, dropped = len(stub.arrivals), stub.dropped
-    stub.gate.clear()
-    try:
-        leaver = await send_only(gw)
-        if not await reached(stub, seen + 1):
-            raise CannotRun("set-up: the job did not start")
-        leaver.close()
-        freed = await status_within(gw, idle, 2)
-        report.check(freed, "disconnect while running: the slot is free within 2 s")
-        report.check(stub.dropped == dropped + 1,
-                     "disconnect while running: the request to the stub is closed")
-    finally:
-        stub.gate.set()
-    await need(gw, idle, "the gateway did not become idle")
+    """Twenty times, as the slot and the request to the stub end separately:
+    each has 2 s from when the caller leaves."""
+    freed = 0
+    closed = []  # seconds until the stub saw each request closed
+    for _ in range(20):
+        seen, dropped = len(stub.arrivals), stub.dropped
+        stub.gate.clear()
+        try:
+            leaver = await send_only(gw)
+            if not await reached(stub, seen + 1):
+                raise CannotRun("set-up: the job did not start")
+            leaver.close()
+            left = time.monotonic()
+            freed += await status_within(gw, idle, 2)
+            while stub.dropped == dropped and time.monotonic() - left < 2:
+                await asyncio.sleep(0.001)
+            if stub.dropped == dropped + 1:
+                closed.append(time.monotonic() - left)
+        finally:
+            stub.gate.set()
+        await need(gw, idle, "the gateway did not become idle")
+    report.check(freed == 20, "disconnect while running: the slot is free within 2 s",
+                 f"{freed} of 20")
+    report.check(len(closed) == 20,
+                 "disconnect while running: the request to the stub is closed within 2 s",
+                 f"{len(closed)} of 20, slowest {max(closed, default=0):.3f} s")
 
 
 async def main(gw: Gateway, report: Report) -> None:
