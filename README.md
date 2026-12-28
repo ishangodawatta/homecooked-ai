@@ -784,13 +784,18 @@ shares one lock.
 
 Rate limits count requests over a sliding 60-second window, kept in memory.
 
-A key over its rate is refused before its body is read, and so is any request
-while the queue is full and every backend is busy. `MAX_HELD_MB` limits the bodies of requests that are still
-arriving, waiting or running, so many large uploads at once cannot use up the
-machine's memory. Fewer than `MAX_QUEUE` jobs then fit if they are large: with
-the defaults, 12 of 20 MiB. The gateway uses more memory than `MAX_HELD_MB`:
-its own, about 40 MiB, and working copies of the bodies it is reading or
-sending.
+A key over its rate is refused without keeping its body, and so is any request
+while the queue is full and every backend is busy. `MAX_HELD_MB` limits the
+bodies of requests that are still arriving, waiting or running, so many large
+uploads at once cannot use up the machine's memory. In all three cases the
+gateway reads the rest of the body and drops it before it answers, so that the
+caller can read the 429 or 503. It gives up after 30 seconds or `MAX_BODY_MB`,
+and a caller still sending then may see a reset connection.
+
+With large bodies, `MAX_HELD_MB` is reached before `MAX_QUEUE`: with the
+defaults, 12 jobs of 20 MiB fit. The gateway uses more memory than
+`MAX_HELD_MB`: its own, about 40 MiB, and working copies of the bodies it is
+reading or sending.
 
 ## Logs
 

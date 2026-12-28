@@ -589,19 +589,23 @@ async def test_job_survives_its_submitter_leaving(h):
 MIB = 1024 * 1024
 
 
-def count_reads(caller):
-    """Count how often the gateway asks this caller for its body. Call it
-    before the caller's task has started."""
-    reads = []
-    original = caller._messages
+def send_in_pieces(caller, h, pieces, last=True):
+    """Have this caller send its body as `pieces` of 1 KiB, and without `last`
+    never finish it. Returns the bytes held by the gateway as each is read.
+    Call it before the caller's task has started."""
+    held = []
 
     class Messages(list):
         def pop(self, *a):
-            reads.append(1)
+            held.append(h.gw.memory.held)
             return super().pop(*a)
 
-    caller._messages = Messages(original)
-    return reads
+    messages = [{"type": "http.request", "body": b" " * 1024, "more_body": True}
+                for _ in range(pieces)]
+    if last:
+        messages[0]["more_body"] = False  # they are taken from the end
+    caller._messages = Messages(messages)
+    return held
 
 
 async def test_large_bodies_are_refused_beyond_the_shared_limit(make):
@@ -639,26 +643,65 @@ async def test_body_without_a_declared_length_is_counted_as_it_arrives(make):
     assert r.status_code == 200
 
 
-async def test_full_queue_and_spent_rate_refuse_before_reading_the_body(make):
+async def test_full_queue_and_spent_rate_read_the_body_but_keep_none(make):
     h = await make(max_queue=1)
     key, limited = h.key(), h.key("limited", rpm=1)
     assert (await h.client.post(CHAT, json=msg(), headers=h.auth(limited))).status_code == 200
     over = Caller(h, CHAT, limited, msg())
-    reads = count_reads(over)
+    held = send_in_pieces(over, h, 5)
     await asyncio.wait_for(over.task, 1)
-    assert over.status == 429 and not reads
+    assert over.status == 429 and held == [0] * 5
 
     running = Caller(h, CHAT, key, msg(delay=0.3))
     await until(lambda: h.backend.running == 1)
     waiting = Caller(h, CHAT, key, msg())
     await until(lambda: slot(h).waiting == 1)
+    before = h.gw.memory.held
     for path in (CHAT, "/v1/jobs"):
         late = Caller(h, path, key, msg())
-        reads = count_reads(late)
+        held = send_in_pieces(late, h, 5)
         await asyncio.wait_for(late.task, 1)
-        assert late.status == 503 and not reads
+        assert late.status == 503 and held == [before] * 5
     await asyncio.wait_for(asyncio.gather(running.task, waiting.task), 2)
     assert (running.status, waiting.status) == (200, 200)
+
+
+async def test_body_refused_part_way_is_let_go_and_read_to_its_end(make):
+    h = await make(max_body_mb=1, max_held_mb=1)
+    key = h.key()
+    first = Caller(h, CHAT, key, msg(delay=0.3, pad="x" * (MIB - 3000)))
+    await until(lambda: h.backend.running == 1)
+    before = h.gw.memory.held
+    late = Caller(h, CHAT, key, msg())
+    held = send_in_pieces(late, h, 10)
+    await asyncio.wait_for(late.task, 1)
+    assert late.status == 503 and len(held) == 10
+    assert max(held) > before and held[-1] == before
+    await asyncio.wait_for(first.task, 2)
+    assert first.status == 200 and h.gw.memory.held == 0
+
+
+async def test_reading_a_refused_body_ends(make, monkeypatch):
+    monkeypatch.setattr("homecooked_ai.app.DISCARD_SECONDS", 0.1)
+    h = await make(max_body_mb=1)
+    key = h.key(rpm=1)
+    assert (await h.client.post(CHAT, json=msg(), headers=h.auth(key))).status_code == 200
+    stalled = Caller(h, CHAT, key, msg())
+    send_in_pieces(stalled, h, 3, last=False)
+    await asyncio.wait_for(stalled.task, 1)
+    assert stalled.status == 429
+
+    monkeypatch.setattr("homecooked_ai.app.DISCARD_SECONDS", 30)
+    endless = Caller(h, CHAT, key, msg())
+    held = send_in_pieces(endless, h, 3000)
+    await asyncio.wait_for(endless.task, 1)
+    assert endless.status == 429 and len(held) == 1025
+
+    leaver = Caller(h, CHAT, key, msg())
+    send_in_pieces(leaver, h, 3, last=False)
+    leaver.leave()
+    await asyncio.wait_for(leaver.task, 1)
+    assert "status=499" in h.log_lines[-1]
 
 
 async def test_refused_requests_do_not_use_up_the_rate(h):

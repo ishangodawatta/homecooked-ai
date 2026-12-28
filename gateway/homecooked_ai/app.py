@@ -28,6 +28,9 @@ from .settings import Settings
 
 T = TypeVar("T")
 
+# Longest the gateway goes on reading the body of a request it has refused.
+DISCARD_SECONDS = 30
+
 
 class ApiError(Exception):
     def __init__(self, status: int, type_: str, code: str, message: str,
@@ -144,7 +147,8 @@ class Gateway:
         if not self.memory.room_for(size):
             raise self.queue_full("The requests already here hold too much data.")
 
-    async def read_body(self, request: Request, share: BodyShare) -> bytes:
+    async def read_body(self, request: Request, stream: AsyncIterator[bytes],
+                        share: BodyShare) -> bytes:
         limit = self.settings.max_body_mb * 1024 * 1024
         declared = request.headers.get("content-length")
         if declared and declared.isdigit():
@@ -153,7 +157,7 @@ class Gateway:
                                f"Request body is larger than {self.settings.max_body_mb} MiB.")
             self.check_room(int(declared))
         chunks, size = [], 0
-        async for chunk in request.stream():
+        async for chunk in stream:
             size += len(chunk)
             if size > limit:
                 raise ApiError(413, "invalid_request_error", "request_too_large",
@@ -163,6 +167,18 @@ class Gateway:
             share.resize(size)
             chunks.append(chunk)
         return b"".join(chunks)
+
+    async def discard(self, stream: AsyncIterator[bytes]) -> None:
+        """Read the rest of a refused body and keep none of it. If the answer
+        came while the caller was still sending, the connection could be reset
+        and the caller would never see why it was refused."""
+        left = self.settings.max_body_mb * 1024 * 1024
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(DISCARD_SECONDS):
+                async for chunk in stream:
+                    left -= len(chunk)
+                    if left < 0:
+                        return
 
     @staticmethod
     def parse(raw: bytes) -> dict:
@@ -179,20 +195,26 @@ class Gateway:
     async def prepare(self, request: Request, key: Key, api: str = CHAT) -> Prepared:
         """Read and check a request. The result holds its share of the body
         memory until admit() fails or finish() is called."""
-        # Refuse what is sure to be refused later before reading its body.
-        self.rate_limit(key, count=False)
-        if self.scheduler.full:
-            raise self.queue_full()
         share = BodyShare(self.memory)
+        stream = request.stream()
         try:
-            return await self.prepare_body(request, key, api, share)
+            try:
+                # Refuse what is sure to be refused later before keeping its body.
+                self.rate_limit(key, count=False)
+                if self.scheduler.full:
+                    raise self.queue_full()
+                raw = await self.read_body(request, stream, share)
+            except ApiError as e:
+                share.release()
+                if e.status != 413:  # its body may be of any size
+                    await self.discard(stream)
+                raise
+            return await self.prepare_body(raw, key, api, share)
         except BaseException:
             share.release()
             raise
 
-    async def prepare_body(self, request: Request, key: Key, api: str,
-                           share: BodyShare) -> Prepared:
-        raw = await self.read_body(request, share)
+    async def prepare_body(self, raw: bytes, key: Key, api: str, share: BodyShare) -> Prepared:
         body = self.parse(raw)
         model = body["model"]
         resolved = self.config.resolve(model)
