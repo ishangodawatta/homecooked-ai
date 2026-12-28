@@ -2,7 +2,8 @@
 """What unwanted traffic does to the gateway.
 
 Starts a temporary gateway container and a stub model server, then sends:
-  1. 200 calls without a key, each declaring a 20 MiB body;
+  1. 200 calls at once without a key, each declaring a 20 MiB body, repeated
+     for 3 s;
   2. 200 connections that send half a request and stop, held for 60 s;
   3. calls with a key limited to one model and 10 requests a minute;
   4. 40 calls at once with a valid key and 20 MiB bodies. Memory is judged once
@@ -15,6 +16,7 @@ Memory is the resident memory of the gateway process (VmRSS, VmHWM).
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import Counter
 
 from gateway_rig import (HOST, MIB, MODEL, OTHER_MODEL, CannotRun, Gateway, HealthProber, Report,
@@ -44,12 +46,19 @@ async def no_key(gw: Gateway, report: Report) -> None:
 
     before, _ = gw.memory_mib()
     with HealthProber(gw.port, every=0.002) as prober:
+        began = time.monotonic()
         got = await asyncio.gather(*(attempt() for _ in range(200)), return_exceptions=True)
-    _, peak = gw.memory_mib()
+        _, peak = gw.memory_mib()
+        # One burst can end before /health has been called three times, so
+        # repeat it. Memory is judged on the first.
+        while time.monotonic() - began < 3:
+            got += await asyncio.gather(*(attempt() for _ in range(200)), return_exceptions=True)
+    _, later = gw.memory_mib()
     statuses = Counter(r if isinstance(r, int) else type(r).__name__ for r in got)
-    report.check(statuses == {401: 200}, "no key: all 200 calls get 401", dict(statuses))
+    report.check(statuses == {401: len(got)}, "no key: all calls get 401", dict(statuses))
     report.check(peak - before < 50, "no key: memory grows by less than 50 MiB",
                  f"{before:.0f} MiB before, {peak:.0f} MiB at peak")
+    print(f"INFO no key: {later:.0f} MiB at peak after {len(got)} calls")
     prober.report(report, "no key")
 
 
