@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import json
 import os
+import sys
 
 import pytest
 
@@ -596,15 +597,22 @@ def send_in_pieces(caller, h, pieces, last=True):
     held = []
 
     class Messages(list):
+        refs = []  # how many references the first piece has, as each is read
+
+        def count_refs(self):
+            return sys.getrefcount(self.first)
+
         def pop(self, *a):
             held.append(h.gw.memory.held)
+            self.refs.append(self.count_refs())
             return super().pop(*a)
 
-    messages = [{"type": "http.request", "body": b" " * 1024, "more_body": True}
-                for _ in range(pieces)]
+    messages = Messages({"type": "http.request", "body": bytes(bytearray(1024)),
+                         "more_body": True} for _ in range(pieces))
+    messages.first = messages[-1]["body"]  # they are taken from the end
     if last:
-        messages[0]["more_body"] = False  # they are taken from the end
-    caller._messages = Messages(messages)
+        messages[0]["more_body"] = False
+    caller._messages = messages
     return held
 
 
@@ -674,9 +682,12 @@ async def test_body_refused_part_way_is_let_go_and_read_to_its_end(make):
     before = h.gw.memory.held
     late = Caller(h, CHAT, key, msg())
     held = send_in_pieces(late, h, 10)
+    messages = late._messages
     await asyncio.wait_for(late.task, 1)
     assert late.status == 503 and len(held) == 10
     assert max(held) > before and held[-1] == before
+    # Let go in fact, not only in the count: only this test still has the first piece.
+    assert messages.refs[-1] == messages.count_refs()
     await asyncio.wait_for(first.task, 2)
     assert first.status == 200 and h.gw.memory.held == 0
 

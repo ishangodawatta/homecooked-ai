@@ -157,16 +157,19 @@ class Gateway:
                                f"Request body is larger than {self.settings.max_body_mb} MiB.")
             self.check_room(int(declared))
         chunks, size = [], 0
-        async for chunk in stream:
-            size += len(chunk)
-            if size > limit:
-                raise ApiError(413, "invalid_request_error", "request_too_large",
-                               f"Request body is larger than {self.settings.max_body_mb} MiB.")
-            # Only what has arrived counts, so a stalled upload reserves nothing.
-            self.check_room(len(chunk))
-            share.resize(size)
-            chunks.append(chunk)
-        return b"".join(chunks)
+        try:
+            async for chunk in stream:
+                size += len(chunk)
+                if size > limit:
+                    raise ApiError(413, "invalid_request_error", "request_too_large",
+                                   f"Request body is larger than {self.settings.max_body_mb} MiB.")
+                # Only what has arrived counts, so a stalled upload reserves nothing.
+                self.check_room(len(chunk))
+                share.resize(size)
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            chunks.clear()  # an exception's traceback would keep them alive
 
     async def discard(self, stream: AsyncIterator[bytes]) -> None:
         """Read the rest of a refused body and keep none of it. If the answer
