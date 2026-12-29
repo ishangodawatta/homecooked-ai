@@ -158,6 +158,9 @@ would open them to every key that allows all models. A path without a row gives
 - A reply can be over 100 MB, and `token_counts` parses the whole of it to log two
   numbers, which takes memory and holds up other callers. Over about 1 MiB, search
   only its start and end for `usage`: servers differ in where they put it.
+- The whole reply is collected before it is sent, and stays in memory, outside
+  `MAX_HELD_MB`, for as long as a caller stalls. Fix that first, for all answers
+  that are not streamed: sending them in timed pieces, as streams are, should do.
 - Never change `encoding_format`: SDKs ask for base64 and decode it themselves.
 
 **Speech**
@@ -167,6 +170,10 @@ would open them to every key that allows all models. A path without a row gives
 - Look for token counts only in `text/event-stream` answers, not in audio.
 - If the backend breaks off, the caller must see a broken connection, not a
   complete file.
+- Before speech is added, decide what to do about players, and test it with a
+  reader at playback speed. The 30-second limit on a write can cut off one that
+  reads only as fast as it plays (a 64 kbit/s MP3 is 8 kB a second), or that
+  pauses for longer.
 
 **Transcription**
 
@@ -181,6 +188,8 @@ would open them to every key that allows all models. A path without a row gives
 - Refuse with 400 a form without `model`, with two, or with one that has a filename
   or a transfer encoding. The backend might read another model from it than the one
   checked here. Error messages must not quote the form.
+- Form fields are text: read `stream` as such, or "false" would count as true.
+- Refuse with 400 a content type that has characters outside ASCII.
 - Answers may be plain text or subtitles. Starlette adds `charset=utf-8` to a
   `text/` type that names none; decide then whether that must be avoided.
 
