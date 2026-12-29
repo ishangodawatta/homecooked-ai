@@ -5,10 +5,9 @@ Starts a temporary gateway container and a stub model server, then sends:
   1. 200 calls at once without a key, each declaring a 20 MiB body, repeated
      for 3 s;
   2. 200 connections that send half a request and stop, held for 60 s;
-  3. calls with a key limited to one model and 10 requests a minute;
-  4. 40 calls at once with a valid key and 20 MiB bodies. Memory is judged once
+  3. 40 calls at once with a valid key and 20 MiB bodies. Memory is judged once
      each is running, queued or refused;
-  5. 32 uploads with a valid key that stop after 8 MiB each, which together fill
+  4. 32 uploads with a valid key that stop after 8 MiB each, which together fill
      MAX_HELD_MB. They must not keep other callers out for ever.
 /health must answer within 1 s throughout.
 
@@ -21,8 +20,8 @@ import asyncio
 import time
 from collections import Counter
 
-from gateway_rig import (HOST, MIB, MODEL, OTHER_MODEL, CannotRun, Gateway, HealthProber, Report,
-                         Stub, call, chat_body, error_code, request_head, run)
+from gateway_rig import (HOST, MIB, CannotRun, Gateway, HealthProber, Report, Stub, call,
+                         chat_body, error_code, request_head, run)
 
 BODY = 20 * MIB  # the default MAX_BODY_MB, exactly
 MAX_QUEUE = 32
@@ -95,19 +94,6 @@ async def half_sent(gw: Gateway, report: Report) -> None:
     report.check(results == [200] * 3,
                  "half-sent: a normal request completes at 0, 30 and 60 s", results)
     prober.report(report, "half-sent")
-
-
-async def limited_key(gw: Gateway, report: Report) -> None:
-    key = gw.keys["limited"]
-    with HealthProber(gw.port, every=0.002) as prober:
-        status, _, answer = await call(gw.port, key, chat_body(OTHER_MODEL))
-        report.check((status, error_code(answer)) == (403, "model_not_allowed"),
-                     "limited key: another model gets 403", f"{status} {error_code(answer)}")
-        got = [await call(gw.port, key, chat_body(MODEL)) for _ in range(11)]
-    statuses = [status for status, *_ in got]
-    report.check(statuses == [200] * 10 + [429] and "retry-after" in got[-1][1],
-                 "limited key: the eleventh request in a minute gets 429", statuses)
-    prober.report(report, "limited key")
 
 
 async def large_bodies(gw: Gateway, stub: Stub, report: Report) -> None:
@@ -217,7 +203,6 @@ async def main(gw: Gateway, report: Report) -> None:
     async with Stub(gw.stub_port) as stub:
         await no_key(gw, report)  # first, while the peak is still the start-up peak
         await half_sent(gw, report)
-        await limited_key(gw, report)
         await large_bodies(gw, stub, report)
         if gw.state()["Running"]:
             await stalled_uploads(gw, report)

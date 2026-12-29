@@ -1,0 +1,70 @@
+# Free GitHub-hosted runners only: this repository is public, so anyone can open
+# a pull request. Never add a self-hosted runner, a secret or pull_request_target.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run; runs on main all finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  gateway:
+    name: Gateway unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          # Both as in gateway/Dockerfile.
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: false
+      # --locked fails if uv.lock is out of date, instead of updating it.
+      - run: uv run --locked pytest -q
+        working-directory: gateway
+
+  setup:
+    name: Setup tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: shellcheck setup homecooked tests/setup_test.sh
+      # setup_test.sh skips its compose cases without Docker Compose. They run
+      # only here, as macOS runners (setup-macos.yml) have no Docker.
+      - name: Docker Compose is available
+        run: docker compose version
+      - run: bash tests/setup_test.sh
+
+  containers:
+    name: Container test (${{ matrix.test }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each on its own runner, as some measure time and memory.
+        test: [image, lock, exposure, refusal]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the gateway image
+        if: matrix.test != 'image' # it builds its own
+        run: docker build --tag homecooked-ai-gateway:local gateway
+      # Exits 2, which fails the job, if the test could not reach a verdict.
+      - run: python3 "tests/gateway_${{ matrix.test }}_test.py"
