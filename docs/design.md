@@ -131,12 +131,84 @@ It is safe to rerun: it keeps the existing `.env` and keys unless asked.
   duplication), with `CLAUDE.md` as a symlink to it.
 - British English in prose. Plain ASCII in code output.
 
-## Later: other kinds of model
+## Adding embeddings, speech or transcription
 
-Route by path as well as by `model`, so embeddings (`/v1/embeddings`),
-speech to text (`/v1/audio/transcriptions`, multipart with `model` as a form
-field) and text to speech (`/v1/audio/speech`) can be added as backends
-through config, sharing the same keys, queue and lock. Not in the first
-version; the first version serves chat models (LLMs and VLMs) only.
+Not offered yet: each waits for somebody who will call it. Each is one row in the
+table in `gateway/homecooked_ai/endpoints.py`, from which the routes are made:
+
+| Field | Says | Chat, Responses | Embeddings | Speech | Transcription |
+|---|---|---|---|---|---|
+| `path` | path under `/v1` and the backend's URL | `chat/completions`, `responses` | `embeddings` | `audio/speech` | `audio/transcriptions` |
+| `body` | reads the body, rewrites `model` | `JsonBody` | `JsonBody` | `JsonBody` | a new `FormBody` |
+| `recipe` | applies a recipe; `None` refuses it with 400 | a function each | `None` | `None` | `None` |
+| `relay` | passes the answer on as it arrives | `None`: if `stream` is true | `False`: never | `True`: always | `None` |
+
+Keys, models, rates, sizes, the queue, the lock and the log line are shared and
+need no change. `/v1/jobs` stays for chat. There is no plug-in system: three known
+rows do not need one, and code from elsewhere would see private content.
+
+**Off by default.** The first one added also adds a setting that lists the extra
+endpoints to open, empty by default: read in `settings.py`, and used in
+`create_app` to choose the rows it passes to `build_app`. Otherwise an upgrade
+would open them to every key that allows all models. A path without a row gives
+404 `not_found`.
+
+**Embeddings**
+
+- A reply can be over 100 MB, and `token_counts` parses the whole of it to log two
+  numbers, which takes memory and holds up other callers. Over about 1 MiB, search
+  only its start and end for `usage`: servers differ in where they put it.
+- The whole reply is collected before it is sent, and stays in memory, outside
+  `MAX_HELD_MB`, for as long as a caller stalls. Fix that first, for all answers
+  that are not streamed: sending them in timed pieces, as streams are, should do.
+- Never change `encoding_format`: SDKs ask for base64 and decode it themselves.
+
+**Speech**
+
+- Always relayed, never collected: a long answer is many megabytes, and the caller
+  wants the first sound at once. There is no `stream` field to go by.
+- Look for token counts only in `text/event-stream` answers, not in audio.
+- If the backend breaks off, the caller must see a broken connection, not a
+  complete file.
+- Before speech is added, decide what to do about players, and test it with a
+  reader at playback speed. The 30-second limit on a write can cut off one that
+  reads only as fast as it plays (a 64 kbit/s MP3 is 8 kB a second), or that
+  pauses for longer.
+
+**Transcription**
+
+- The body is `multipart/form-data`. `FormBody` goes in a new file, `multipart.py`,
+  and has what `JsonBody` has: it is made from the body and its content type, and
+  gives `model`, `stream`, `content_type` (the caller's, as it holds the boundary)
+  and `encode`.
+- `model` may follow the file, so the whole body is read first, in memory.
+  `encode` replaces only the bytes of the `model` value; all others stay as sent.
+- Never use Starlette's form parser (`request.form()`): it writes files over 1 MB
+  to disk and loses the original bytes.
+- Refuse with 400 a form without `model`, with two, or with one that has a filename
+  or a transfer encoding. The backend might read another model from it than the one
+  checked here. Error messages must not quote the form.
+- Form fields are text: read `stream` as such, or "false" would count as true.
+- Refuse with 400 a content type that has characters outside ASCII.
+- Answers may be plain text or subtitles. Starlette adds `charset=utf-8` to a
+  `text/` type that names none; decide then whether that must be avoided.
+
+**Never log or store** text, token numbers, audio, voices, filenames, prompts,
+transcripts or vectors (text can be recovered from them), nor a form's boundary.
+
+**Tests each needs**, with a stub backend, over HTTP as in
+`gateway/tests/test_endpoints.py`, whose made-up rows stand for these three:
+
+- bytes and content types unchanged both ways, apart from `model`; unknown fields
+  survive;
+- each status in the README's error table, a recipe refused, and 404 when off;
+- one queue with chat, and the slot, lock and memory freed after every ending;
+- marked content in every private field, and in a backend error, never in a log;
+- embeddings: a reply of several MB is not parsed whole, and its count is logged;
+- speech: the first bytes arrive before the last are made; a backend that breaks off;
+- transcription: `model` before and after the file, sent in small pieces; bytes in
+  the audio that look like a boundary; every refused form.
+
+Out of scope: `/v1/audio/translations`, and real-time audio over WebSockets.
 
 Front-door secrets live in `secrets/` (mode 600); runtime state in `state/`.

@@ -10,6 +10,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TypeVar
 
 import httpx
@@ -21,6 +22,8 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from .config import Config, Resolved
+from .endpoints import CHAT, ENDPOINTS, Endpoint
+from .errors import ApiError, bad_request
 from .keys import Key, KeyStore
 from .logs import Log
 from .scheduler import BodyMemory, BodyShare, HostLock, QueueFull, QueueTimeout, Scheduler
@@ -38,30 +41,6 @@ DISCARD_SECONDS = 30
 # Longest one write of a streamed answer may wait for the caller to read. Until
 # the stream ends it holds a slot and the lock.
 WRITE_SECONDS = 30
-
-
-class ApiError(Exception):
-    def __init__(self, status: int, type_: str, code: str, message: str,
-                 param: str | None = None, retry_after: int | None = None):
-        super().__init__(message)
-        self.status, self.type, self.code, self.param = status, type_, code, param
-        self.message, self.retry_after = message, retry_after
-
-    def body(self) -> dict:
-        return {"error": {"message": self.message, "type": self.type,
-                          "param": self.param, "code": self.code}}
-
-    def response(self, request_id: str) -> JSONResponse:
-        headers = {"X-Request-Id": request_id}
-        if self.retry_after is not None:
-            headers["Retry-After"] = str(self.retry_after)
-        if self.status == 408:  # the rest of the body is still to come
-            headers["Connection"] = "close"
-        return JSONResponse(self.body(), status_code=self.status, headers=headers)
-
-
-def _bad(message: str, param: str | None = None) -> ApiError:
-    return ApiError(400, "invalid_request_error", "invalid_request", message, param)
 
 
 @dataclass
@@ -84,12 +63,6 @@ class Job:
                 "result": self.result, "error": self.error}
 
 
-# The OpenAI-compatible endpoints passed through, as paths under the backend's
-# base URL: Chat Completions and the newer Responses API.
-CHAT = "chat/completions"
-RESPONSES = "responses"
-
-
 @dataclass
 class Prepared:
     key: Key
@@ -98,8 +71,9 @@ class Prepared:
     body: bytes  # as sent to the backend; much smaller than parsed JSON can be
     share: BodyShare
     bytes_in: int
-    stream: bool
-    api: str = CHAT
+    stream: bool  # pass the answer on as it arrives
+    endpoint: Endpoint
+    content_type: str  # of `body`
 
 
 @dataclass
@@ -201,19 +175,7 @@ class Gateway:
                     if left < 0:
                         return
 
-    @staticmethod
-    def parse(raw: bytes) -> dict:
-        try:
-            body = json.loads(raw)
-        except ValueError:
-            raise _bad("Request body is not valid JSON.") from None
-        if not isinstance(body, dict):
-            raise _bad("Request body must be a JSON object.")
-        if not isinstance(body.get("model"), str) or not body["model"]:
-            raise _bad("'model' is required.", "model")
-        return body
-
-    async def prepare(self, request: Request, key: Key, api: str = CHAT) -> Prepared:
+    async def prepare(self, request: Request, key: Key, endpoint: Endpoint) -> Prepared:
         """Read and check a request. The result holds its share of the body
         memory until admit() fails or finish() is called."""
         share = BodyShare(self.memory)
@@ -230,14 +192,16 @@ class Gateway:
                 if e.status not in (408, 413):  # too slow, or of any size
                     await self.discard(stream)
                 raise
-            return await self.prepare_body(raw, key, api, share)
+            content_type = request.headers.get("content-type", "")
+            return await self.prepare_body(raw, content_type, key, endpoint, share)
         except BaseException:
             share.release()
             raise
 
-    async def prepare_body(self, raw: bytes, key: Key, api: str, share: BodyShare) -> Prepared:
-        body = self.parse(raw)
-        model = body["model"]
+    async def prepare_body(self, raw: bytes, content_type: str, key: Key, endpoint: Endpoint,
+                           share: BodyShare) -> Prepared:
+        body = endpoint.body(raw, content_type)
+        model = body.model
         resolved = self.config.resolve(model)
         if resolved is None and len(self.config.configured) < len(self.config.backends):
             # Parsed JSON can be many times larger than its text, so never keep
@@ -245,36 +209,19 @@ class Gateway:
             del body
             await self.poll_backends()  # a backend may have started or gained a model
             resolved = self.config.resolve(model)
-            body = self.parse(raw)
+            body = endpoint.body(raw, content_type)
         if resolved is None:
             raise ApiError(404, "invalid_request_error", "model_not_found",
                            f"Model '{model}' is not offered here.", "model")
         if not key.allows(model):
             raise ApiError(403, "permission_error", "model_not_allowed",
                            f"Model '{model}' is not allowed for this key.", "model")
-        body["model"] = resolved.backend_model
-        recipe = resolved.recipe
-        if recipe and api == RESPONSES:
-            # The same recipe in the Responses API's terms: instructions and
-            # text.format. The recipe's prompt comes first, as with Chat.
-            if recipe.system_prompt:
-                given = body.get("instructions")
-                body["instructions"] = (f"{recipe.system_prompt}\n\n{given}"
-                                        if isinstance(given, str) and given
-                                        else recipe.system_prompt)
-            if recipe.schema is not None:
-                text = body.get("text") if isinstance(body.get("text"), dict) else {}
-                body["text"] = {**text, "format": {
-                    "type": "json_schema", "name": recipe.name,
-                    "schema": recipe.schema, "strict": True}}
-        elif recipe:
-            if recipe.system_prompt:
-                body["messages"] = [{"role": "system", "content": recipe.system_prompt},
-                                    *(body.get("messages") or [])]
-            if recipe.schema is not None:
-                body["response_format"] = {"type": "json_schema", "json_schema": {
-                    "name": recipe.name, "schema": recipe.schema, "strict": True}}
-        out = json.dumps(body).encode()
+        if resolved.recipe:
+            if endpoint.recipe is None:
+                raise bad_request(f"Model '{model}' is a recipe, which /v1/{endpoint.path} "
+                                  "does not take.", "model")
+            endpoint.recipe(body.fields, resolved.recipe)
+        out = body.encode(resolved.backend_model)
         # Encoding can make it several times larger: 2 bytes of UTF-8 become 6.
         if len(out) > self.memory.limit:  # no use in trying again
             raise ApiError(413, "invalid_request_error", "request_too_large",
@@ -282,7 +229,9 @@ class Gateway:
         self.check_room(len(out) - share.size)
         self.rate_limit(key)
         share.resize(len(out))
-        return Prepared(key, model, resolved, out, share, len(raw), bool(body.get("stream")), api)
+        stream = body.stream if endpoint.relay is None else endpoint.relay
+        return Prepared(key, model, resolved, out, share, len(raw), stream, endpoint,
+                        body.content_type)
 
     # --- Running a job -------------------------------------------------------
 
@@ -327,11 +276,11 @@ class Gateway:
         backend = p.resolved.backend
         # httpx would ask for compressed answers. A caller is not told of any
         # compression, so it could not read them.
-        headers = {"content-type": "application/json", "accept-encoding": "identity"}
+        headers = {"content-type": p.content_type, "accept-encoding": "identity"}
         if backend.api_key:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
-            "POST", f"{backend.url}/{p.api}", headers=headers,
+            "POST", f"{backend.url}/{p.endpoint.path}", headers=headers,
             content=p.body,
             timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
 
@@ -368,7 +317,7 @@ class Gateway:
                     tokens: Counts = (None, None), path: str = "") -> None:
         tokens_in, tokens_out = tokens
         if not path and p:
-            path = f"/v1/{p.api}"
+            path = f"/v1/{p.endpoint.path}"
         self.log.emit(
             "info", "request", id=rid, path=path or None,
             key=key.name if key else None,
@@ -478,7 +427,8 @@ class RelayResponse(StreamingResponse):
             await self.cleanup()
 
 
-def build_app(gw: Gateway, poll: bool = True) -> Starlette:
+def build_app(gw: Gateway, poll: bool = True,
+              endpoints: tuple[Endpoint, ...] = ENDPOINTS) -> Starlette:
 
     def refuse(rid: str, e: ApiError, path: str, key: Key | None = None,
                p: Prepared | None = None) -> Response:
@@ -487,24 +437,18 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         gw.log_request(rid, p, key, e.status, None, None, 0, path=path)
         return e.response(rid)
 
-    async def chat(request: Request) -> Response:
-        return await relay_api(request, CHAT)
-
-    async def responses(request: Request) -> Response:
-        return await relay_api(request, RESPONSES)
-
-    async def relay_api(request: Request, api: str) -> Response:
+    async def relay_api(request: Request, endpoint: Endpoint) -> Response:
         rid = _rid()
         key = p = None
         try:
             key = gw.authenticate(request)
-            p = await gw.prepare(request, key, api)
+            p = await gw.prepare(request, key, endpoint)
             wait = await while_connected(request, gw.admit(p),
                                          undo=lambda _: gw.finish(p, None))
         except ApiError as e:
-            return refuse(rid, e, f"/v1/{api}", key, p)
+            return refuse(rid, e, f"/v1/{endpoint.path}", key, p)
         except ClientDisconnect:
-            gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{api}")
+            gw.log_request(rid, p, key, 499, None, None, 0, path=f"/v1/{endpoint.path}")
             return Response(status_code=499)
         headers = {"X-Request-Id": rid, "X-Queue-Wait-Ms": str(int(wait * 1000))}
         started = time.monotonic()
@@ -648,10 +592,10 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
         expire_jobs()
         try:
             key = gw.authenticate(request)
-            p = await gw.prepare(request, key)
+            p = await gw.prepare(request, key, CHAT)
             try:
                 if p.stream:
-                    raise _bad("'stream' must be false for /v1/jobs.", "stream")
+                    raise bad_request("'stream' must be false for /v1/jobs.", "stream")
                 if gw.scheduler.waiting >= gw.settings.max_queue:
                     raise gw.queue_full()
             except ApiError:
@@ -714,8 +658,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
     return Starlette(
         middleware=middleware,
         routes=[
-            Route("/v1/chat/completions", chat, methods=["POST"]),
-            Route("/v1/responses", responses, methods=["POST"]),
+            *(Route(f"/v1/{e.path}", partial(relay_api, endpoint=e), methods=["POST"])
+              for e in endpoints),
             Route("/v1/models", models, methods=["GET"]),
             Route("/v1/jobs", submit_job, methods=["POST"]),
             Route("/v1/jobs/{job_id}", get_job, methods=["GET"]),
