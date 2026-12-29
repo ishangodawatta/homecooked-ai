@@ -1,0 +1,39 @@
+# Separate from ci.yml and only for changes to setup, as GitHub is at times short
+# of macOS runners. The rules at the top of ci.yml apply here too.
+name: Setup on macOS
+
+on:
+  pull_request:
+    paths:
+      - setup
+      - homecooked
+      - .env.example
+      - tests/setup_test.sh
+      - .github/workflows/setup-macos.yml
+  push:
+    branches: [main]
+    paths:
+      - setup
+      - homecooked
+      - .env.example
+      - tests/setup_test.sh
+      - .github/workflows/setup-macos.yml
+
+permissions:
+  contents: read
+
+# Groups are shared across the repository, so this must differ from ci.yml's.
+concurrency:
+  group: setup-macos-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  setup:
+    name: Setup tests on macOS
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash tests/setup_test.sh

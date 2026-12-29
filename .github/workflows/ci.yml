@@ -35,24 +35,18 @@ jobs:
         working-directory: gateway
 
   setup:
-    name: Setup tests (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Setup tests
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: shellcheck
-        if: runner.os == 'Linux'
         run: shellcheck setup homecooked tests/setup_test.sh
-      # setup_test.sh skips its compose cases without Docker Compose. macOS
-      # runners have no Docker, so make sure that they run on Linux.
+      # setup_test.sh skips its compose cases without Docker Compose. They run
+      # only here, as macOS runners (setup-macos.yml) have no Docker.
       - name: Docker Compose is available
-        if: runner.os == 'Linux'
         run: docker compose version
       - run: bash tests/setup_test.sh
 

@@ -86,13 +86,14 @@ built to match it. This file adds only what the README does not say.
 - `tests/gateway_image_test.py` builds the image under a temporary name and
   checks that it holds the versions in `gateway/uv.lock` (needs the internet).
 - Cover the error table in the README: each status and `code` has a test.
-- CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on pull requests
-  and pushes to `main`, on GitHub-hosted runners only: the gateway tests,
-  `shellcheck`, `tests/setup_test.sh` on Linux and macOS, and the four container
-  tests on Linux. macOS runners have no Docker, so there `setup_test.sh` skips its
-  Compose cases. Add new shell scripts to the `shellcheck` step. Pin actions to
-  full commit SHAs, and use no secrets, `pull_request_target` or self-hosted
-  runners: anyone can open a pull request.
+- CI runs on pull requests and pushes to `main`, on GitHub-hosted runners only.
+  [ci.yml](.github/workflows/ci.yml) runs the gateway tests, `shellcheck`,
+  `tests/setup_test.sh` and the four container tests, all on Linux.
+  [setup-macos.yml](.github/workflows/setup-macos.yml) runs `tests/setup_test.sh`
+  on macOS, only when a file in its `paths` changes; without Docker there, its
+  Compose cases are skipped. Add new shell scripts to the `shellcheck` step. Pin
+  actions to full commit SHAs, and use no secrets, `pull_request_target` or
+  self-hosted runners: anyone can open a pull request.
 
 ## Repository rules
 
