@@ -12,6 +12,8 @@
 # calls a real model server, starts containers or services, or changes this
 # machine's Tailscale.
 
+# The checks with sh -c '...' expand their variables in that inner shell.
+# shellcheck disable=SC2016
 set -u
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -43,7 +45,7 @@ mkdir -p "$WORK/host"
 export HOST_LOG="$WORK/host.log"
 : > "$HOST_LOG"
 for c in launchctl systemctl loginctl tailscale; do
-  # shellcheck disable=SC2016  # expanded when the stand-in runs
+  # $* and $HOST_LOG are expanded when the stand-in runs.
   printf '#!/bin/sh\nprintf "%%s %%s\\n" %s "$*" >> "$HOST_LOG"\n' "$c" > "$WORK/host/$c"
 done
 chmod +x "$WORK/host/"*
