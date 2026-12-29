@@ -851,8 +851,13 @@ A streaming caller that stops reading but stays connected must not hold its slot
 and the lock for ever either. Once the buffers on the way are full and the caller
 takes nothing for 30 seconds, the gateway closes the connection and frees the
 slot. The answer is then cut short, without the end that marks a whole one. A
-slow model does not count, nor does a caller that reads slowly but steadily, at
-about 10 kB a second or more.
+slow model does not count.
+
+On a direct connection, a caller that reads slowly but steadily, at about 10 kB a
+second or more, is not cut off. A front door (Tailscale or Cloudflare) has buffers
+of its own, which it may refill only now and then, so the speed needed can be
+higher there. That matters only for answers of roughly a megabyte or more;
+ordinary chat answers are too small to be affected.
 
 With large bodies, `MAX_HELD_MB` is reached before `MAX_QUEUE`: with the
 defaults, 12 jobs of 20 MiB fit. The gateway uses more memory than
