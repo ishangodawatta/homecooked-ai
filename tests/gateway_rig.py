@@ -93,7 +93,7 @@ class Gateway:
         self.lock_path.touch()
         entries = []
         one_use = [(f"one-use-{i}", ["*"], 1) for i in range(self.one_use_keys)]
-        for name, models, rpm in [("main", ["*"], 0), ("limited", [MODEL], 10), *one_use]:
+        for name, models, rpm in [("main", ["*"], 0), *one_use]:
             key = self.keys[name] = "hck_" + secrets.token_urlsafe(32)
             entries.append({"name": name, "sha256": hashlib.sha256(key.encode()).hexdigest(),
                             "models": models, "rpm": rpm, "priority": 0})
