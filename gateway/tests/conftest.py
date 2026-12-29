@@ -1,9 +1,11 @@
 import asyncio
+import contextlib
 import json
 import os
 
 import httpx
 import pytest
+import uvicorn
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
@@ -192,6 +194,21 @@ class Caller:
 
     def leave(self) -> None:
         self._gone.set()
+
+
+@contextlib.asynccontextmanager
+async def serving(app, http="auto"):
+    """Serve `app` on a free port of 127.0.0.1; gives its URL and server. For what an
+    in-process client cannot show: buffers that fill, and compressed answers."""
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", http=http,
+                                           log_level="critical"))
+    task = asyncio.create_task(server.serve())
+    await until(lambda: server.started)
+    try:
+        yield "http://%s:%d" % server.servers[0].sockets[0].getsockname(), server
+    finally:
+        server.should_exit = server.force_exit = True
+        await task
 
 
 async def until(condition, timeout: float = 2) -> None:

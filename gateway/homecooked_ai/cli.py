@@ -42,9 +42,10 @@ def main(argv: list[str] | None = None) -> int:
         import uvicorn
 
         from .app import create_app
+        from .server import Connection
 
         uvicorn.run(create_app(settings), host=settings.host, port=settings.port,
-                    log_level="warning", access_log=False)
+                    http=Connection, log_level="warning", access_log=False)
         return 0
 
     store = KeyStore(settings.keys_file)
