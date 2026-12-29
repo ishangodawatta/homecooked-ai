@@ -68,7 +68,7 @@ class Backend:
         self.got: list[tuple[str, str, bytes]] = []
         self.running = self.most_running = 0
         self.hold: asyncio.Event | None = None  # wait for it before the last piece
-        self.delay = 0.0
+        self.gate: asyncio.Event | None = None  # wait for it before answering
         self.status = 200
 
     async def answer(self, request: Request):
@@ -76,7 +76,8 @@ class Backend:
         self.got.append((path, request.headers["content-type"], await request.body()))
         self.running += 1
         self.most_running = max(self.most_running, self.running)
-        await asyncio.sleep(self.delay)
+        if self.gate:
+            await self.gate.wait()
         self.running -= 1
         answer_type = next((r[3] for e, r in ROWS.items() if path.endswith(e.path)), "text/x")
 
@@ -171,13 +172,14 @@ async def test_queue_is_shared_with_chat(make, row):
     h = await make(CONFIG, max_queue=1)
     key = h.key()
     async with calling(h) as (backend, client):
-        backend.delay = 0.3
+        backend.gate = asyncio.Event()
         chat = asyncio.create_task(client.post(CHAT, json={"model": "m"}, headers=h.auth(key)))
         await until(lambda: backend.running == 1)
         waiting = asyncio.create_task(call(h, client, row, key))
         await until(lambda: h.gw.scheduler.waiting == 1)
         full = await call(h, client, row, key)
         assert full.status_code == 503 and full.json()["error"]["code"] == "queue_full"
+        backend.gate.set()
         assert (await chat).status_code == (await waiting).status_code == 200
     assert backend.most_running == 1 and len(backend.got) == 2
     assert h.gw.scheduler.slots["b"].running == 0 and h.gw.memory.held == 0
