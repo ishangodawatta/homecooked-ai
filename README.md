@@ -640,8 +640,12 @@ The backend's response (status, body and, when `stream` is true, the
 server-sent events) is returned unchanged. Errors the backend returns, such as
 400 for a bad parameter, are passed through with their status.
 
+The gateway asks the backend for uncompressed answers. If one comes compressed
+with gzip or deflate all the same, it is decompressed.
+
 A streaming request holds its slot until the stream ends or the caller
-disconnects. Nothing is sent while the request waits in the queue.
+disconnects, or takes none of the answer for 30 seconds while more is ready (see
+[Limits](#limits)). Nothing is sent while the request waits in the queue.
 
 ### `POST /v1/responses`
 
@@ -812,6 +816,7 @@ shares one lock.
 | Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
 | Request body size | `MAX_BODY_MB` | 413 |
 | Time for the request body to arrive | fixed: 5 minutes, and 30 seconds without any of it | 408 `upload_timeout` |
+| Time a streamed answer waits for the caller to read on | fixed: 30 seconds | the connection is closed |
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
 | Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
@@ -841,6 +846,13 @@ stalls, such as a laptop that goes to sleep, must not hold its part for ever.
 After 30 seconds without data, or 5 minutes in all, the gateway drops the body,
 answers 408 and closes the connection. A 20 MiB body needs about 0.6 Mbit/s to
 arrive in time.
+
+A streaming caller that stops reading but stays connected must not hold its slot
+and the lock for ever either. Once the buffers on the way are full and the caller
+takes nothing for 30 seconds, the gateway closes the connection and frees the
+slot. The answer is then cut short, without the end that marks a whole one. A
+slow model does not count, nor does a caller that reads slowly but steadily, at
+about 10 kB a second or more.
 
 With large bodies, `MAX_HELD_MB` is reached before `MAX_QUEUE`: with the
 defaults, 12 jobs of 20 MiB fit. The gateway uses more memory than

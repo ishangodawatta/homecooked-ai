@@ -21,6 +21,7 @@ from starlette.routing import Route
 
 from conftest import serving, until
 from homecooked_ai import app as gateway_app
+from homecooked_ai.server import Connection
 
 CHAT = "/v1/chat/completions"
 BODY = {"model": "m1", "messages": [], "stream": True}
@@ -35,7 +36,7 @@ async def gateway(h, answer):
     async with (asyncio.timeout(20), serving(backend) as (url, _),
                 httpx.AsyncClient() as h.gw.client):
         h.gw.config.backends["backend"].url = f"{url}/v1"
-        async with serving(h.app) as (address, server):
+        async with serving(h.app, http=Connection) as (address, server):
             yield address, server.server_state.connections
 
 
@@ -55,7 +56,7 @@ async def raw_call(h, address):
 
 
 async def test_caller_that_stops_reading_loses_its_slot(make, tmp_path, monkeypatch):
-    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.5, raising=False)
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.5)
     lock = tmp_path / "gpu.lock"
     lock.touch()
     h = await make(lock_file=str(lock))
@@ -93,7 +94,7 @@ async def test_caller_that_stops_reading_loses_its_slot(make, tmp_path, monkeypa
 async def test_slow_but_steady_reader_gets_it_all(h, monkeypatch):
     """At 640 kB a second and a limit of 1 s, it would be cut off if one write
     could wait for 1 MB to be read, as with Linux's usual send buffer."""
-    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 1, raising=False)
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 1)
     size, piece = 4 * 1024 * 1024, bytes(range(256)) * 256
 
     async def long(request: Request):
@@ -113,7 +114,7 @@ async def test_slow_but_steady_reader_gets_it_all(h, monkeypatch):
 
 
 async def test_slow_model_does_not_end_the_stream(h, monkeypatch):
-    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.1, raising=False)
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.1)
 
     async def slow(request: Request):
         async def body():

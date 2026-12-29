@@ -197,11 +197,11 @@ class Caller:
 
 
 @contextlib.asynccontextmanager
-async def serving(app, **options):
+async def serving(app, http="auto"):
     """Serve `app` on a free port of 127.0.0.1; gives its URL and server. For what an
     in-process client cannot show: buffers that fill, and compressed answers."""
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off",
-                                           log_level="critical", **options))
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off", http=http,
+                                           log_level="critical"))
     task = asyncio.create_task(server.serve())
     await until(lambda: server.started)
     try:

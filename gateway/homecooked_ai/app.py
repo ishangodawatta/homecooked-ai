@@ -35,6 +35,9 @@ UPLOAD_IDLE_SECONDS = 30
 UPLOAD_SECONDS = 300
 # Longest the gateway goes on reading the body of a request it has refused.
 DISCARD_SECONDS = 30
+# Longest one write of a streamed answer may wait for the caller to read. Until
+# the stream ends it holds a slot and the lock.
+WRITE_SECONDS = 30
 
 
 class ApiError(Exception):
@@ -322,7 +325,9 @@ class Gateway:
 
     def backend_request(self, p: Prepared) -> httpx.Request:
         backend = p.resolved.backend
-        headers = {"content-type": "application/json"}
+        # httpx would ask for compressed answers. A caller is not told of any
+        # compression, so it could not read them.
+        headers = {"content-type": "application/json", "accept-encoding": "identity"}
         if backend.api_key:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
@@ -435,12 +440,19 @@ async def while_connected(request: Request, work: Coroutine[None, None, T],
     return task.result()
 
 
+class CallerStalled(Exception):
+    pass
+
+
 class RelayResponse(StreamingResponse):
     """A StreamingResponse that awaits `cleanup` once when it ends, however it ends.
 
     A `finally` inside the streamed generator is not enough: if the caller
     leaves before the first chunk is asked for, the generator never starts, and
     then its `finally` never runs.
+
+    It also ends if the caller takes nothing for WRITE_SECONDS. Only writes are
+    timed, so a slow backend does not count against the caller.
     """
 
     def __init__(self, content: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[None]],
@@ -449,8 +461,19 @@ class RelayResponse(StreamingResponse):
         self.cleanup = cleanup
 
     async def __call__(self, scope, receive, send) -> None:
+        async def timed_send(message) -> None:
+            try:
+                async with asyncio.timeout(WRITE_SECONDS):
+                    await send(message)
+            except TimeoutError:
+                raise CallerStalled from None
+
         try:
-            await super().__call__(scope, receive, send)
+            await super().__call__(scope, receive, timed_send)
+        except CallerStalled:
+            # The answer is left without its end, so it cannot pass for a whole one.
+            if drop := scope.get("state", {}).get("drop_connection"):
+                drop()
         finally:
             await self.cleanup()
 
@@ -528,7 +551,8 @@ def build_app(gw: Gateway, poll: bool = True) -> Starlette:
 
         async def relay() -> AsyncIterator[bytes]:
             nonlocal sent
-            async for chunk in upstream.aiter_raw():
+            # Uncompressed, should the backend compress in spite of being asked not to.
+            async for chunk in upstream.aiter_bytes():
                 sent += len(chunk)
                 usage.feed(chunk)
                 yield chunk
