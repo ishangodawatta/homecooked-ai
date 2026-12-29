@@ -7,6 +7,9 @@ built to match it. This file adds only what the README does not say.
 ## Where things are
 
 - Design and scope: [docs/design.md](docs/design.md).
+- Endpoints passed through to the backend: one row each in
+  [endpoints.py](gateway/homecooked_ai/endpoints.py). To add one, see
+  [docs/design.md](docs/design.md#adding-embeddings-speech-or-transcription).
 - How other tools compare: [docs/landscape.md](docs/landscape.md).
 - Settings: [README, Configuration reference](README.md#configuration-reference);
   every variable also appears, with its default, in [.env.example](.env.example).
