@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TypeVar
 
 import httpx
@@ -45,6 +46,10 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
+# What sending to a backend raises if it cannot be reached. All but the first are for
+# a mistyped address, of which httpx checks only a part. A port over 65535 gives an
+# OverflowError, in a group if it comes from connecting.
+UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, ExceptionGroup)
 
 
 @dataclass
@@ -294,7 +299,7 @@ class Gateway:
         except httpx.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except httpx.HTTPError:
+        except UNREACHABLE:
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend could not be reached.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -313,8 +318,7 @@ class Gateway:
                            retry_after=self.scheduler.retry_after()) from None
         finally:
             await upstream.aclose()
-        return (upstream.status_code, content,
-                upstream.headers.get("content-type", "application/json"))
+        return upstream.status_code, content, content_type(upstream, "application/json")
 
     def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
                     wait: float | None, ran: float | None, bytes_out: int,
@@ -343,13 +347,20 @@ class Gateway:
                 r.raise_for_status()
                 backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
                 backend.up = True
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            except Exception:  # whatever it is, the other backends need their turn
                 backend.up = False
 
     async def poll_forever(self) -> None:
         while True:
             await self.poll_backends()
             await asyncio.sleep(self.settings.health_interval)
+
+
+def content_type(answer: httpx.Response, default: str) -> str:
+    """The backend's, written so that Starlette, which encodes it as Latin-1, sends
+    the same bytes. It would raise for other characters."""
+    value = answer.headers.get("content-type", default)
+    return value.encode(answer.headers.encoding).decode("latin-1")
 
 
 def _rid() -> str:
@@ -542,8 +553,7 @@ def build_app(gw: Gateway, poll: bool = True,
                 gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
 
         return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
-                             media_type=upstream.headers.get("content-type",
-                                                             "text/event-stream"),
+                             media_type=content_type(upstream, "text/event-stream"),
                              headers=headers)
 
     async def models(request: Request) -> Response:
@@ -706,5 +716,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
     settings = settings or Settings.from_env()
     gw = Gateway(settings, Config.load(settings), KeyStore(settings.keys_file),
                  Log(settings.log_level, settings.log_format),
-                 httpx.AsyncClient(timeout=httpx.Timeout(settings.backend_timeout, connect=10)))
+                 httpx.AsyncClient(
+                     timeout=httpx.Timeout(settings.backend_timeout, connect=10),
+                     # All callers share the client, so it must keep no cookies.
+                     cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[]))))
     return build_app(gw)

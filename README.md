@@ -641,7 +641,8 @@ server-sent events) is returned unchanged. Errors the backend returns, such as
 400 for a bad parameter, are passed through with their status.
 
 The gateway asks the backend for uncompressed answers. If one comes compressed
-with gzip or deflate all the same, it is decompressed.
+with gzip or deflate all the same, it is decompressed. Cookies a backend sets are
+not kept, so they cannot reach the backend with another caller's request.
 
 A streaming request holds its slot until the stream ends or the caller
 disconnects, or takes none of the answer for 30 seconds while more is ready (see
@@ -760,7 +761,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 408 | `invalid_request_error` | `upload_timeout` | The request body stopped arriving for 30 seconds, or took more than 5 minutes. | no |
 | 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`, or than `MAX_HELD_MB` once encoded for the model server. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
-| 502 | `server_error` | `backend_unavailable` | The backend refused the connection or sent a malformed response. | yes |
+| 502 | `server_error` | `backend_unavailable` | The backend refused the connection, its address is not valid, or it sent a malformed response. | yes |
 | 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
 | 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
 | 504 | `server_error` | `backend_timeout` | The backend took longer than `BACKEND_TIMEOUT_SECONDS`. | no |
@@ -897,6 +898,19 @@ event over 1 MiB is relayed but not searched for counts.
 
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
+
+An unexpected failure gets an `error` line, for example when the backend breaks
+off a streamed answer. The caller's stream then ends without its proper end, and
+the request keeps its own line, with the status already sent:
+
+```text
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx.RemoteProtocolError raised=_transports/default.py:118 at=homecooked_ai/app.py:530
+```
+
+`source` is the part that reported it, `type` the kind of exception (with its
+`errno` name if it has one), `at` the last place in the gateway's code and
+`raised` where the exception came from. The message and the traceback are left
+out, because they can quote a request or an answer.
 
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.
