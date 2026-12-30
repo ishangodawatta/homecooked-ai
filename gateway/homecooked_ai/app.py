@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TypeVar
 
-import httpx
+import httpx2
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -86,7 +86,7 @@ class Gateway:
     config: Config
     keys: KeyStore
     log: Log
-    client: httpx.AsyncClient
+    client: httpx2.AsyncClient
     scheduler: Scheduler = field(init=False)
     lock: HostLock = field(init=False)
     memory: BodyMemory = field(init=False)
@@ -276,9 +276,9 @@ class Gateway:
         self.scheduler.release(p.resolved.backend.name, ran)
         p.share.release()
 
-    def backend_request(self, p: Prepared) -> httpx.Request:
+    def backend_request(self, p: Prepared) -> httpx2.Request:
         backend = p.resolved.backend
-        # httpx would ask for compressed answers. A caller is not told of any
+        # httpx2 would ask for compressed answers. A caller is not told of any
         # compression, so it could not read them.
         headers = {"content-type": p.content_type, "accept-encoding": "identity"}
         if backend.api_key:
@@ -286,15 +286,15 @@ class Gateway:
         return self.client.build_request(
             "POST", f"{backend.url}/{p.endpoint.path}", headers=headers,
             content=p.body,
-            timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
+            timeout=httpx2.Timeout(self.settings.backend_timeout, connect=10))
 
-    async def send(self, p: Prepared) -> httpx.Response:
+    async def send(self, p: Prepared) -> httpx2.Response:
         try:
             return await self.client.send(self.backend_request(p), stream=True)
-        except httpx.TimeoutException:
+        except httpx2.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend could not be reached.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -304,10 +304,10 @@ class Gateway:
         upstream = await self.send(p)
         try:
             content = await upstream.aread()
-        except httpx.TimeoutException:
+        except httpx2.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend sent a malformed response.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -343,7 +343,7 @@ class Gateway:
                 r.raise_for_status()
                 backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
                 backend.up = True
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            except (httpx2.HTTPError, ValueError, KeyError, TypeError, AttributeError):
                 backend.up = False
 
     async def poll_forever(self) -> None:
@@ -706,5 +706,5 @@ def create_app(settings: Settings | None = None) -> Starlette:
     settings = settings or Settings.from_env()
     gw = Gateway(settings, Config.load(settings), KeyStore(settings.keys_file),
                  Log(settings.log_level, settings.log_format),
-                 httpx.AsyncClient(timeout=httpx.Timeout(settings.backend_timeout, connect=10)))
+                 httpx2.AsyncClient(timeout=httpx2.Timeout(settings.backend_timeout, connect=10)))
     return build_app(gw)

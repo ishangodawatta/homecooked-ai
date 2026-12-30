@@ -245,8 +245,8 @@ async def test_backend_errors_pass_through(h):
 async def test_backend_down_502(make, tmp_path):
     h = await make(config={"backends": [{"name": "dead", "url": "http://127.0.0.1:9/v1"}],
                            "models": [{"name": "m1", "backend": "dead"}]})
-    import httpx
-    h.gw.client = httpx.AsyncClient()  # a real client, so the connection is refused
+    import httpx2
+    h.gw.client = httpx2.AsyncClient()  # a real client, so the connection is refused
     key = h.key()
     r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
     assert r.status_code == 502 and r.json()["error"]["code"] == "backend_unavailable"
@@ -381,14 +381,14 @@ def test_bad_keys_file_keeps_last_valid_copy(tmp_path):
 
 
 async def test_backend_timeout_504(h):
-    import httpx
+    import httpx2
 
     def slow(request):
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "m1"}]})
-        raise httpx.ReadTimeout("timed out", request=request)
+            return httpx2.Response(200, json={"data": [{"id": "m1"}]})
+        raise httpx2.ReadTimeout("timed out", request=request)
 
-    h.gw.client = httpx.AsyncClient(transport=httpx.MockTransport(slow))
+    h.gw.client = httpx2.AsyncClient(transport=httpx2.MockTransport(slow))
     key = h.key()
     r = await h.client.post(CHAT, json=msg(), headers=h.auth(key))
     assert r.status_code == 504 and r.json()["error"]["code"] == "backend_timeout"
