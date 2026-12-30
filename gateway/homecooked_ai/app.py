@@ -52,6 +52,13 @@ WRITE_BYTES = 64 * 1024
 # OverflowError, in a group if it comes from connecting.
 UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, ExceptionGroup)
 
+
+def is_fault(exc: Exception) -> bool:
+    """Whether a failed call to a backend is due to its address or key, or to a fault
+    here, and so not a server that is down, slow or refusing."""
+    return (not isinstance(exc, httpx.HTTPError)
+            or isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)))
+
 # The error of a job whose backend gave none, or an answer that is no JSON object.
 BACKEND_ERROR = {"message": "The backend returned an error.", "type": "server_error",
                  "param": None, "code": "backend_error"}
@@ -309,7 +316,9 @@ class Gateway:
         except httpx.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except UNREACHABLE:
+        except UNREACHABLE as e:
+            if is_fault(e):
+                report(e)
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend could not be reached.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -356,9 +365,13 @@ class Gateway:
                 r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
                 r.raise_for_status()
                 backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
-                backend.up = True
-            except Exception:  # whatever it is, the other backends need their turn
+                backend.up, backend.fault = True, None
+            except Exception as e:  # whatever it is, the other backends need their turn
                 backend.up = False
+                fault = type(e) if is_fault(e) else None
+                if fault and fault != backend.fault:  # once, not at every check
+                    report(e)
+                backend.fault = fault
 
     async def poll_forever(self) -> None:
         while True:

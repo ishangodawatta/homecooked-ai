@@ -918,6 +918,11 @@ the request keeps its own line, with the status already sent:
 `raised` where the exception came from. The message and the traceback are left
 out, because they can quote a request or an answer.
 
+A backend address or key that cannot be used, such as one with a mistyped port,
+gets an `error` line at each call that needs it, beside the request's own line
+with `status=502`, and one from the health check. A backend that is only down
+gets none.
+
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.
 
