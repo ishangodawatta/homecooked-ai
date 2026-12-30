@@ -6,13 +6,13 @@ backend, and looks at everything the process writes.
 
 import asyncio
 import contextlib
-import gzip
 import json
 import os
 import re
 import socket
 import subprocess
 import sys
+import zlib
 
 import pytest
 
@@ -135,12 +135,15 @@ async def serve(tmp_path, config=""):
         server.close()
 
 
-HALF_ZIPPED = gzip.compress(FIRST + os.urandom(50_000))[:30_000]
+_zip = zlib.compressobj(wbits=31)  # gzip
+# All of FIRST can be read from this, and what follows is never valid: the next
+# block would begin with ANSWER, whose length fields do not match.
+ZIPPED_START = _zip.compress(FIRST) + _zip.flush(zlib.Z_SYNC_FLUSH)
 BROKEN_STREAMS = {
     "malformed chunk": (CHUNKED + b"\r\n" + chunk(FIRST) + ANSWER + b"\r\n", False),
     "broken connection": (CHUNKED + b"\r\n" + chunk(FIRST) + b"ff\r\n" + ANSWER, True),
-    "bad compressed data": (CHUNKED + b"Content-Encoding: gzip\r\n\r\n" + chunk(HALF_ZIPPED)
-                            + chunk(ANSWER * 5000) + END, False),
+    "bad compressed data": (CHUNKED + b"Content-Encoding: gzip\r\n\r\n" + chunk(ZIPPED_START)
+                            + chunk(ANSWER) + END, False),
 }
 
 
