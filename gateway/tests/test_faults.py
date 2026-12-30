@@ -172,7 +172,7 @@ async def test_mistyped_address_harms_no_other_backend(tmp_path, url):
     async with serve(tmp_path, config) as (gw, backend):
         for stream in (False, True):
             answer = await gw.call({"model": "bad", "stream": stream})
-            assert answer.startswith(b"HTTP/1.1 502"), answer
+            assert answer.startswith(b"HTTP/1.1 502"), (stream, gw.out.read_text())
             error = json.loads(answer.partition(b"\r\n\r\n")[2])["error"]
             assert (error["type"], error["code"]) == ("server_error", "backend_unavailable")
         await gw.is_idle()
@@ -183,7 +183,7 @@ async def test_mistyped_address_harms_no_other_backend(tmp_path, url):
 async def test_backend_cookies_are_not_kept(tmp_path):
     async with serve(tmp_path) as (gw, backend):
         backend.answer = (b"HTTP/1.1 200 OK\r\nSet-Cookie: who=one; Path=/\r\n"
-                          b"Content-Length: 2\r\n\r\n{}")
+                          b"Connection: close\r\nContent-Length: 2\r\n\r\n{}")
         for key in (0, 1):
             assert b" 200 " in await gw.call({"model": "m1"}, key=key)
         posts = [head.lower() for head in backend.heads if head.startswith(b"POST")]
