@@ -20,6 +20,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .config import Config, Resolved
 from .endpoints import CHAT, ENDPOINTS, Endpoint
@@ -38,9 +39,12 @@ UPLOAD_IDLE_SECONDS = 30
 UPLOAD_SECONDS = 300
 # Longest the gateway goes on reading the body of a request it has refused.
 DISCARD_SECONDS = 30
-# Longest one write of a streamed answer may wait for the caller to read. Until
-# the stream ends it holds a slot and the lock.
+# Longest one write of an answer may wait for the caller to read. Until the answer
+# ends it holds memory and, if streamed, a slot and the lock.
 WRITE_SECONDS = 30
+# Most of an answer written at once. The web server takes a write of any size
+# without waiting, so only the next one shows whether the caller is reading.
+WRITE_BYTES = 64 * 1024
 
 
 @dataclass
@@ -393,15 +397,53 @@ class CallerStalled(Exception):
     pass
 
 
+class TimedWrites:
+    """ASGI middleware that drops a caller who takes nothing for WRITE_SECONDS.
+
+    Every answer is written in pieces of at most WRITE_BYTES, and each write is
+    timed by itself: the whole may take any time. Only writes are timed, so a slow
+    backend does not count against the caller.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+
+        async def write(message: Message) -> None:
+            try:
+                async with asyncio.timeout(WRITE_SECONDS):
+                    await send(message)
+            except TimeoutError:
+                # The answer is left without its end, so it cannot pass for a whole one.
+                if drop := scope.get("state", {}).get("drop_connection"):
+                    drop()
+                raise CallerStalled from None
+
+        async def timed_send(message: Message) -> None:
+            body = message.get("body", b"")
+            if len(body) <= WRITE_BYTES:
+                return await write(message)
+            for start in range(0, len(body), WRITE_BYTES):
+                await write({"type": "http.response.body", "more_body": True,
+                             "body": body[start:start + WRITE_BYTES]})
+            # An end of its own, so that the last piece is waited for too.
+            await write({**message, "body": b""})
+
+        try:
+            await self.app(scope, receive, timed_send)
+        except CallerStalled:
+            await asyncio.sleep(0)  # let the server see that the connection is gone
+
+
 class RelayResponse(StreamingResponse):
     """A StreamingResponse that awaits `cleanup` once when it ends, however it ends.
 
     A `finally` inside the streamed generator is not enough: if the caller
     leaves before the first chunk is asked for, the generator never starts, and
     then its `finally` never runs.
-
-    It also ends if the caller takes nothing for WRITE_SECONDS. Only writes are
-    timed, so a slow backend does not count against the caller.
     """
 
     def __init__(self, content: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[None]],
@@ -410,19 +452,8 @@ class RelayResponse(StreamingResponse):
         self.cleanup = cleanup
 
     async def __call__(self, scope, receive, send) -> None:
-        async def timed_send(message) -> None:
-            try:
-                async with asyncio.timeout(WRITE_SECONDS):
-                    await send(message)
-            except TimeoutError:
-                raise CallerStalled from None
-
         try:
-            await super().__call__(scope, receive, timed_send)
-        except CallerStalled:
-            # The answer is left without its end, so it cannot pass for a whole one.
-            if drop := scope.get("state", {}).get("drop_connection"):
-                drop()
+            await super().__call__(scope, receive, send)
         finally:
             await self.cleanup()
 
@@ -645,9 +676,9 @@ def build_app(gw: Gateway, poll: bool = True,
                 task.cancel()
             await gw.client.aclose()
 
+    middleware = [Middleware(TimedWrites)]  # outermost, so that it times every answer
     # Browsers may call the API from these web pages only. No cookies are
     # involved (the key is a bearer token), so credentials stay off.
-    middleware = []
     if gw.settings.cors_origins:
         middleware.append(Middleware(
             CORSMiddleware, allow_origins=list(gw.settings.cors_origins),

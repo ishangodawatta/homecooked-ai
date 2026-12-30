@@ -18,6 +18,6 @@ class Connection(AutoHTTPProtocol):
         super().connection_made(transport)
         sock = transport.get_extra_info("socket")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
-        # For RelayResponse, as request.state. Closing would wait for the caller
+        # For TimedWrites, as request.state. Closing would wait for the caller
         # to take what is still unsent; this drops it.
         self.app_state = {**self.app_state, "drop_connection": transport.abort}
