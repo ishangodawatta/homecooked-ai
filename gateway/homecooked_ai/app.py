@@ -45,6 +45,9 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
+# What sending to a backend raises if it cannot be reached. The last three are for
+# a mistyped address, of which httpx checks only a part.
+UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError)
 
 
 @dataclass
@@ -294,7 +297,7 @@ class Gateway:
         except httpx.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except httpx.HTTPError:
+        except UNREACHABLE:
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend could not be reached.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -343,7 +346,7 @@ class Gateway:
                 r.raise_for_status()
                 backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
                 backend.up = True
-            except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+            except Exception:  # whatever it is, the other backends need their turn
                 backend.up = False
 
     async def poll_forever(self) -> None:
