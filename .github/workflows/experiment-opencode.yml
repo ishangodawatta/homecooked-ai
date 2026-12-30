@@ -1,0 +1,60 @@
+# Temporary: runs only on its own experiment branch. Not for main.
+name: "Experiment: OpenCode through the gateway"
+
+on:
+  push:
+    branches: [orchestrator/homecooked-ai-20/opencode-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experiment-opencode
+  cancel-in-progress: true
+
+env:
+  OPENCODE_VERSION: "2.7.0"
+  OPENCODE_INTEGRITY: sha512-tPsF4X3FBAcdcfKIanxLFDG8xv7N+zbMDErWo1/U+EqgKrwxbj5bF9km0MY4Rhe+RvUk26TBXRtGe/D4vq2AEA==
+  OPENCODE_BINARY_INTEGRITY: sha512-BHQKQLSCXRDZwDoc1A1UpOoV/G1bvv8K0RZC9pOqJHyQ6P+O2qnbSdr7UyVRCDfpTS8MO8+KgfdbZYcgvjscZA==
+
+jobs:
+  check:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [connect, wait-300, wait-120, stop-ctrl-c, stop-sigterm, stop-sigkill,
+               stop-queued, timeout-never-clears, timeout-clears, full-never-clears, full-clears]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install the gateway from uv.lock
+        run: uv sync --locked --no-dev
+        working-directory: gateway
+      - name: Install OpenCode and check its origin
+        run: |
+          mkdir "$RUNNER_TEMP/opencode" && cd "$RUNNER_TEMP/opencode"
+          npm init -y > /dev/null
+          # Scripts off until the checksums and signatures have been checked.
+          npm install --ignore-scripts --save-exact --no-fund "@opencode/cli@$OPENCODE_VERSION"
+          test "$(jq -r '.packages["node_modules/@opencode/cli"].integrity' package-lock.json)" = "$OPENCODE_INTEGRITY"
+          test "$(jq -r '.packages["node_modules/@opencode/cli-linux-x64"].integrity' package-lock.json)" = "$OPENCODE_BINARY_INTEGRITY"
+          npm audit signatures
+          npm rebuild @opencode/cli
+          node --version; npm --version
+          HOME="$(mktemp -d)" OPENCODE_DISABLE_AUTOUPDATE=1 ./node_modules/.bin/opencode --version
+      - name: Run the check without a network
+        run: |
+          sudo unshare --net -- bash -c 'ip link set lo up && exec "$@"' _ \
+            setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups \
+            env PATH="$PATH" HOME="$HOME" python3 experiments/opencode/check.py \
+            "${{ matrix.part }}" "$PWD/gateway/.venv/bin/homecooked-ai" \
+            "$RUNNER_TEMP/opencode/node_modules/.bin/opencode"
