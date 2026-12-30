@@ -19,6 +19,8 @@ class Backend:
     # Filled by the health poll: whether GET /models answered, and what it listed.
     up: bool = False
     listed: list[str] = field(default_factory=list)
+    # The kind of fault last logged by the health poll, until it changes.
+    fault: type[Exception] | None = None
 
 
 @dataclass(frozen=True)

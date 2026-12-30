@@ -3,6 +3,7 @@ outputs or keys."""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -29,7 +30,9 @@ class Log:
         else:
             parts = [f"{k}={v}" for k, v in fields.items() if v is not None]
             line = " ".join([now, level, event, *parts])
-        print(line, file=self.stream, flush=True)
+        # A full disk or a closed pipe must not fail the request being logged.
+        with contextlib.suppress(OSError, ValueError):
+            print(line, file=self.stream, flush=True)
 
 
 PACKAGE = str(Path(__file__).parent)
@@ -37,6 +40,11 @@ PACKAGE = str(Path(__file__).parent)
 
 def _place(filename: str, line: int | None) -> str:
     return f"{'/'.join(Path(filename).parts[-2:])}:{line}"
+
+
+def _steps(exc: BaseException) -> list[tuple[str, int]]:
+    return [(frame.f_code.co_filename, line)
+            for frame, line in traceback.walk_tb(exc.__traceback__)]
 
 
 class ErrorLines(logging.Handler):
@@ -56,14 +64,14 @@ class ErrorLines(logging.Handler):
         # uvicorn logs some exceptions as the message itself.
         exc = record.exc_info[1] if record.exc_info else record.msg
         if isinstance(exc, BaseException):
+            steps = _steps(exc)
             while isinstance(exc, BaseExceptionGroup):
                 exc = exc.exceptions[0]
+                steps += _steps(exc)  # a group's own say where our code was
             fields["type"] = f"{type(exc).__module__}.{type(exc).__qualname__}".removeprefix(
                 "builtins.")
             if isinstance(exc, OSError):
                 fields["errno"] = errno.errorcode.get(exc.errno)
-            steps = [(frame.f_code.co_filename, line)
-                     for frame, line in traceback.walk_tb(exc.__traceback__)]
             if steps:
                 fields["raised"] = _place(*steps[-1])
                 ours = [step for step in steps if step[0].startswith(PACKAGE)]

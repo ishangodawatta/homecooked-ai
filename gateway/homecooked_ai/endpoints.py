@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from .config import Recipe
 from .errors import bad_request
 
+TOO_DEEP = "Request body is nested too deeply."
+
 
 class JsonBody:
     """A request body that is a JSON object.
@@ -24,6 +26,8 @@ class JsonBody:
             self.fields = json.loads(raw)
         except ValueError:
             raise bad_request("Request body is not valid JSON.") from None
+        except RecursionError:
+            raise bad_request(TOO_DEEP) from None
         if not isinstance(self.fields, dict):
             raise bad_request("Request body must be a JSON object.")
         self.model = self.fields.get("model")
@@ -33,7 +37,10 @@ class JsonBody:
 
     def encode(self, model: str) -> bytes:
         """The body for the backend, with `model` in place of the caller's."""
-        return json.dumps({**self.fields, "model": model}).encode()
+        try:
+            return json.dumps({**self.fields, "model": model}).encode()
+        except RecursionError:  # writing can allow fewer levels than reading
+            raise bad_request(TOO_DEEP) from None
 
 
 def chat_recipe(body: dict, recipe: Recipe) -> None:

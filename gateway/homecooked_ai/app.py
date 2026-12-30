@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import secrets
 import time
 from collections import defaultdict, deque
@@ -50,6 +51,23 @@ WRITE_BYTES = 64 * 1024
 # a mistyped address, of which httpx checks only a part. A port over 65535 gives an
 # OverflowError, in a group if it comes from connecting.
 UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, ExceptionGroup)
+
+
+def is_fault(exc: Exception) -> bool:
+    """Whether a failed call to a backend is due to its address or key, or to a fault
+    here, and so not a server that is down, slow or refusing."""
+    return (not isinstance(exc, httpx.HTTPError)
+            or isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)))
+
+
+# The error of a job whose backend gave none, or an answer that is no JSON object.
+BACKEND_ERROR = {"message": "The backend returned an error.", "type": "server_error",
+                 "param": None, "code": "backend_error"}
+
+
+def report(exc: Exception) -> None:
+    """Log an exception that is dealt with. `capture` keeps its text out of the log."""
+    logging.getLogger("homecooked_ai").error("", exc_info=exc)
 
 
 @dataclass
@@ -299,7 +317,9 @@ class Gateway:
         except httpx.TimeoutException:
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except UNREACHABLE:
+        except UNREACHABLE as e:
+            if is_fault(e):
+                report(e)
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend could not be reached.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -345,10 +365,16 @@ class Gateway:
             try:
                 r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
                 r.raise_for_status()
-                backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
-                backend.up = True
-            except Exception:  # whatever it is, the other backends need their turn
+                # An id that is not text, or cannot be sent, would break the whole list.
+                backend.listed = [m["id"] for m in r.json().get("data", [])
+                                  if isinstance(m.get("id"), str) and m["id"].isprintable()]
+                backend.up, backend.fault = True, None
+            except Exception as e:  # whatever it is, the other backends need their turn
                 backend.up = False
+                fault = type(e) if is_fault(e) else None
+                if fault and fault != backend.fault:  # once, not at every check
+                    report(e)
+                backend.fault = fault
 
     async def poll_forever(self) -> None:
         while True:
@@ -598,12 +624,22 @@ def build_app(gw: Gateway, poll: bool = True,
             gw.jobs.pop(jid, None)
 
     async def run_job(job: Job, p: Prepared) -> None:
+        """Run a job to its end, which it reaches whatever goes wrong. An exception
+        left in the task would never be logged, and would hold the request."""
         try:
-            await gw.admit(p)
-        except ApiError as e:
-            job.status, job.finished = "failed", int(time.time())
+            await attempt_job(job, p)
+        except Exception as e:
+            if not isinstance(e, ApiError):
+                report(e)
+                e = ApiError(500, "server_error", "internal_error",
+                             "The gateway failed unexpectedly.")
+            job.status, job.result = "failed", None
             job.error = {**e.body()["error"], "status": e.status}
-            return
+        finally:
+            job.finished = int(time.time())
+
+    async def attempt_job(job: Job, p: Prepared) -> None:
+        await gw.admit(p)
         job.status, job.started = "running", int(time.time())
         started = time.monotonic()
         ran = None
@@ -611,20 +647,20 @@ def build_app(gw: Gateway, poll: bool = True,
             status, content, _ = await gw.run_buffered(p)
             ran = time.monotonic() - started
             parsed = None
-            with contextlib.suppress(ValueError):
+            try:
                 parsed = json.loads(content)
+            except ValueError:
+                pass
+            except RecursionError as e:  # nested too deeply
+                report(e)
             if 200 <= status < 300 and isinstance(parsed, dict):
                 job.status, job.result = "succeeded", parsed
             else:
                 err = (parsed or {}).get("error") if isinstance(parsed, dict) else None
                 job.status = "failed"
-                job.error = {**(err if isinstance(err, dict) else {
-                    "message": "The backend returned an error.", "type": "server_error",
-                    "param": None, "code": "backend_error"}), "status": status}
-        except ApiError as e:
-            job.status, job.error = "failed", {**e.body()["error"], "status": e.status}
+                job.error = {**(err if isinstance(err, dict) else BACKEND_ERROR),
+                             "status": status}
         finally:
-            job.finished = int(time.time())
             await gw.finish(p, ran)
 
     async def submit_job(request: Request) -> Response:
@@ -668,7 +704,17 @@ def build_app(gw: Gateway, poll: bool = True,
         if job is None or job.key != key.name:
             return refuse(rid, ApiError(404, "invalid_request_error", "job_not_found",
                                         "No such job."), "/v1/jobs/{id}", key)
-        return JSONResponse(job.view(), headers={"X-Request-Id": rid})
+        try:
+            return JSONResponse(job.view(), headers={"X-Request-Id": rid})
+        except (ValueError, RecursionError) as e:
+            # Python reads some answers that it cannot write: NaN, half a surrogate
+            # pair, or a level too many. Found here, as a check when the job ends
+            # would write every answer twice.
+            report(e)
+            status = job.error["status"] if job.error else 200
+            job.status, job.result = "failed", None
+            job.error = {**BACKEND_ERROR, "status": status}
+            return JSONResponse(job.view(), headers={"X-Request-Id": rid})
 
     async def not_found(request: Request, exc) -> Response:
         return ApiError(404, "invalid_request_error", "not_found",

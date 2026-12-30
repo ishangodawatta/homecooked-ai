@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import fcntl
 import json
 import os
@@ -8,6 +9,8 @@ from pathlib import Path
 import pytest
 
 from conftest import Caller, until
+from homecooked_ai.endpoints import JsonBody
+from homecooked_ai.errors import ApiError
 from homecooked_ai.keys import KeyStore, hash_key
 
 CHAT = "/v1/chat/completions"
@@ -333,6 +336,78 @@ async def test_jobs_submit_and_collect_only_by_owner(h):
     assert r.status_code == 404 and r.json()["error"]["code"] == "job_not_found"
     r = await h.client.post("/v1/jobs", json=msg(stream=True), headers=h.auth(key))
     assert r.status_code == 400
+
+
+def nested(depth: int) -> bytes:
+    return b'{"model": "m1", "messages": %s"SECRET-PROMPT"%s}' % (b"[" * depth, b"]" * depth)
+
+
+@pytest.mark.parametrize("path", [CHAT, "/v1/responses", "/v1/jobs"])
+async def test_body_nested_too_deeply_is_refused(h, path):
+    r = await h.client.post(path, content=nested(100_000), headers=h.auth(h.key()))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_request"
+    assert h.gw.memory.held == 0 and not h.gw.jobs
+    assert h.gw.scheduler.slots["backend"].running == 0
+    line, = h.log_lines
+    assert f"path={path} key=t" in line and "status=400" in line and "SECRET" not in line
+
+
+def test_body_just_shallow_enough_to_read_is_sent_or_refused():
+    """Python may be able to read a level or two more than it can write."""
+    low, high = 1, 100_000
+    while high - low > 1:
+        middle = (low + high) // 2
+        try:
+            json.loads(nested(middle))
+            low = middle
+        except RecursionError:
+            high = middle
+    for depth in range(max(1, low - 10), high + 10):
+        try:
+            assert JsonBody(nested(depth), "").encode("m1")
+        except ApiError as e:
+            assert e.status == 400
+
+
+async def test_job_that_cannot_start_holds_nothing(make, tmp_path):
+    h = await make(lock_file=str(tmp_path))  # a folder: it cannot be locked
+    await h.client.post("/v1/jobs", json=msg(), headers=h.auth(h.key()))
+    job, = h.gw.jobs.values()
+    await until(lambda: job.task.done())
+    assert job.status == "failed" and job.finished
+    assert job.task.exception() is None  # its traceback would hold the request
+    assert h.gw.memory.held == 0 and h.gw.scheduler.slots["backend"].running == 0
+
+
+async def test_calls_work_when_the_log_cannot_be_written(h):
+    class Full:
+        def write(self, text):
+            raise OSError(errno.ENOSPC, "no space")
+
+        def flush(self):
+            pass
+
+    h.gw.log.stream = Full()
+    auth = h.auth(h.key())
+    for body in (msg(), msg(stream=True)):
+        assert (await h.client.post(CHAT, json=body, headers=auth)).status_code == 200
+    assert (await h.client.post(CHAT, json=msg("none"), headers=auth)).status_code == 404
+    assert (await h.client.post("/v1/jobs", json=msg(), headers=auth)).status_code == 202
+
+
+async def test_model_ids_that_are_not_text_are_left_out(h):
+    h.backend.models = ["m1", ["a"], {"a": 1}, 5, None, "two\nlines", "m2"]
+    await h.gw.poll_backends()
+    r = await h.client.get("/v1/models", headers=h.auth(h.key()))
+    assert [m["id"] for m in r.json()["data"]] == ["m1", "m2"]
+
+
+async def test_health_check_reports_a_mistyped_address_once(make, caplog):
+    h = await make({"backends": [{"name": "bad", "url": "http://localhost:port/v1"}]})
+    for _ in range(3):
+        await h.gw.poll_backends()
+    record, = [r for r in caplog.records if r.name == "homecooked_ai"]
+    assert record.exc_info
 
 
 async def test_unknown_path_404(h):
