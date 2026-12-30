@@ -317,8 +317,7 @@ class Gateway:
                            retry_after=self.scheduler.retry_after()) from None
         finally:
             await upstream.aclose()
-        return (upstream.status_code, content,
-                upstream.headers.get("content-type", "application/json"))
+        return upstream.status_code, content, content_type(upstream, "application/json")
 
     def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
                     wait: float | None, ran: float | None, bytes_out: int,
@@ -354,6 +353,13 @@ class Gateway:
         while True:
             await self.poll_backends()
             await asyncio.sleep(self.settings.health_interval)
+
+
+def content_type(answer: httpx.Response, default: str) -> str:
+    """The backend's, written so that Starlette, which encodes it as Latin-1, sends
+    the same bytes. It would raise for other characters."""
+    value = answer.headers.get("content-type", default)
+    return value.encode(answer.headers.encoding).decode("latin-1")
 
 
 def _rid() -> str:
@@ -546,8 +552,7 @@ def build_app(gw: Gateway, poll: bool = True,
                 gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
 
         return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
-                             media_type=upstream.headers.get("content-type",
-                                                             "text/event-stream"),
+                             media_type=content_type(upstream, "text/event-stream"),
                              headers=headers)
 
     async def models(request: Request) -> Response:
