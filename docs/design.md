@@ -94,6 +94,9 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
   it does not limit how many run. It does not unload models or free GPU memory.
 - Streaming jobs hold their slot until the stream ends, or until the caller has
   taken nothing for 30 seconds while more is ready.
+- Every answer, streamed or not, is written in pieces of at most 64 KiB, and each
+  write may wait 30 seconds for the caller. After that the connection is dropped,
+  so a stalled caller cannot keep a large answer in memory.
 - Jobs submitted through `/v1/jobs` have the same wait limit as live requests
   (`MAX_WAIT_SECONDS`).
 
@@ -159,8 +162,7 @@ would open them to every key that allows all models. A path without a row gives
   numbers, which takes memory and holds up other callers. Over about 1 MiB, search
   only its start and end for `usage`: servers differ in where they put it.
 - The whole reply is collected before it is sent, and stays in memory, outside
-  `MAX_HELD_MB`, for as long as a caller stalls. Fix that first, for all answers
-  that are not streamed: sending them in timed pieces, as streams are, should do.
+  `MAX_HELD_MB`, until the caller has taken it or has stalled for 30 seconds.
 - Never change `encoding_format`: SDKs ask for base64 and decode it themselves.
 
 **Speech**

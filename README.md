@@ -816,7 +816,7 @@ shares one lock.
 | Requests per minute per key | `--rpm`, `DEFAULT_RPM` | 429 |
 | Request body size | `MAX_BODY_MB` | 413 |
 | Time for the request body to arrive | fixed: 5 minutes, and 30 seconds without any of it | 408 `upload_timeout` |
-| Time a streamed answer waits for the caller to read on | fixed: 30 seconds | the connection is closed |
+| Time an answer waits for the caller to read on | fixed: 30 seconds | the connection is closed |
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
 | Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
@@ -852,6 +852,12 @@ and the lock for ever either. Once the buffers on the way are full and the calle
 takes nothing for 30 seconds, the gateway closes the connection and frees the
 slot. The answer is then cut short, without the end that marks a whole one. A
 slow model does not count.
+
+The same limit applies to answers that are not streamed, including job results.
+They hold no slot while they are sent, but they do hold memory. The limit is on
+each wait, not on the whole answer, which may take as long as it needs. An answer
+that fits in the buffers on the way, up to a few hundred kilobytes, is never cut
+off: it counts as sent, though the caller may not have read it.
 
 On a direct connection, a caller that reads slowly but steadily, at about 10 kB a
 second or more, is not cut off. A front door (Tailscale or Cloudflare) has buffers
