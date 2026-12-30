@@ -641,7 +641,8 @@ server-sent events) is returned unchanged. Errors the backend returns, such as
 400 for a bad parameter, are passed through with their status.
 
 The gateway asks the backend for uncompressed answers. If one comes compressed
-with gzip or deflate all the same, it is decompressed.
+with gzip or deflate all the same, it is decompressed. Cookies a backend sets are
+not kept, so they cannot reach the backend with another caller's request.
 
 A streaming request holds its slot until the stream ends or the caller
 disconnects, or takes none of the answer for 30 seconds while more is ready (see

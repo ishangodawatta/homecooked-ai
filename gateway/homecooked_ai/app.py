@@ -11,6 +11,7 @@ from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TypeVar
 
 import httpx
@@ -709,5 +710,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
     settings = settings or Settings.from_env()
     gw = Gateway(settings, Config.load(settings), KeyStore(settings.keys_file),
                  Log(settings.log_level, settings.log_format),
-                 httpx.AsyncClient(timeout=httpx.Timeout(settings.backend_timeout, connect=10)))
+                 httpx.AsyncClient(
+                     timeout=httpx.Timeout(settings.backend_timeout, connect=10),
+                     # All callers share the client, so it must keep no cookies.
+                     cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[]))))
     return build_app(gw)
