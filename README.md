@@ -674,7 +674,7 @@ between the two APIs. Recent Ollama versions do. A backend without it answers
 ```
 
 Lists the models, aliases and recipes the key may use. `owned_by` is the
-backend name.
+backend name. A backend's model whose id is not printable text is left out.
 
 ### `POST /v1/jobs`
 

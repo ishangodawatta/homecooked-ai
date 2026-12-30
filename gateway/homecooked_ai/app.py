@@ -364,7 +364,9 @@ class Gateway:
             try:
                 r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
                 r.raise_for_status()
-                backend.listed = [m["id"] for m in r.json().get("data", []) if "id" in m]
+                # An id that is not text, or cannot be sent, would break the whole list.
+                backend.listed = [m["id"] for m in r.json().get("data", [])
+                                  if isinstance(m.get("id"), str) and m["id"].isprintable()]
                 backend.up, backend.fault = True, None
             except Exception as e:  # whatever it is, the other backends need their turn
                 backend.up = False
