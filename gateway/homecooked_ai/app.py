@@ -59,6 +59,7 @@ def is_fault(exc: Exception) -> bool:
     return (not isinstance(exc, httpx.HTTPError)
             or isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)))
 
+
 # The error of a job whose backend gave none, or an answer that is no JSON object.
 BACKEND_ERROR = {"message": "The backend returned an error.", "type": "server_error",
                  "param": None, "code": "backend_error"}
@@ -632,7 +633,8 @@ def build_app(gw: Gateway, poll: bool = True,
                 report(e)
                 e = ApiError(500, "server_error", "internal_error",
                              "The gateway failed unexpectedly.")
-            job.status, job.error = "failed", {**e.body()["error"], "status": e.status}
+            job.status, job.result = "failed", None
+            job.error = {**e.body()["error"], "status": e.status}
         finally:
             job.finished = int(time.time())
 

@@ -42,6 +42,11 @@ def _place(filename: str, line: int | None) -> str:
     return f"{'/'.join(Path(filename).parts[-2:])}:{line}"
 
 
+def _steps(exc: BaseException) -> list[tuple[str, int]]:
+    return [(frame.f_code.co_filename, line)
+            for frame, line in traceback.walk_tb(exc.__traceback__)]
+
+
 class ErrorLines(logging.Handler):
     """Writes what uvicorn, asyncio and other libraries log as `error` lines.
 
@@ -59,14 +64,14 @@ class ErrorLines(logging.Handler):
         # uvicorn logs some exceptions as the message itself.
         exc = record.exc_info[1] if record.exc_info else record.msg
         if isinstance(exc, BaseException):
+            steps = _steps(exc)
             while isinstance(exc, BaseExceptionGroup):
                 exc = exc.exceptions[0]
+                steps += _steps(exc)  # a group's own say where our code was
             fields["type"] = f"{type(exc).__module__}.{type(exc).__qualname__}".removeprefix(
                 "builtins.")
             if isinstance(exc, OSError):
                 fields["errno"] = errno.errorcode.get(exc.errno)
-            steps = [(frame.f_code.co_filename, line)
-                     for frame, line in traceback.walk_tb(exc.__traceback__)]
             if steps:
                 fields["raised"] = _place(*steps[-1])
                 ours = [step for step in steps if step[0].startswith(PACKAGE)]
