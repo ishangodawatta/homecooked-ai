@@ -43,7 +43,7 @@ jobs:
   existing:
     name: ${{ matrix.test }}, ${{ matrix.version }}, ${{ matrix.round }}
     needs: lock
-    if: needs.lock.outputs.current == 'true'
+    if: needs.lock.outputs.current == 'true' && !contains(github.event.head_commit.message, '[probe only]')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:

@@ -32,6 +32,7 @@ TLS_PORT = 18443
 JSON = b"Content-Type: application/json\r\n"
 SSE = b"Content-Type: text/event-stream\r\n"
 MARK = "PRIVATE-MARKER"
+ANSWER_MARK = b"ANSWER-MARKER"
 checks: dict[str, list] = {}   # name: [passed, detail]
 same: dict[str, object] = {}   # must be equal for both versions
 notes: dict[str, object] = {}  # recorded without a verdict
@@ -284,7 +285,7 @@ async def compressed(gw: Gateway, be: Backend) -> None:
 async def callers_leave(gw: Gateway, be: Backend) -> None:
     for when in ("before the first byte, streamed", "before the first byte, whole",
                  "mid-stream, backend quiet", "mid-stream, backend sending"):
-        took, free = [], 0
+        took, free, early = [], 0, 0
         for _ in range(10):
             started, closed = asyncio.Event(), asyncio.Event()
 
@@ -315,16 +316,19 @@ async def callers_leave(gw: Gateway, be: Backend) -> None:
             await started.wait()
             if when.startswith("mid"):
                 await reader.readuntil(b"data: 1\n\n")
-            writer.close()
+            await asyncio.sleep(0.3)  # control: the gateway must not have hung up already
+            early += closed.is_set()
             left = time.monotonic()
+            writer.close()
             try:
                 await asyncio.wait_for(closed.wait(), 2)
-                took.append(round(time.monotonic() - left, 3))
+                took.append(round(1000 * (time.monotonic() - left), 2))
             except asyncio.TimeoutError:
                 pass
             free += await slot_free(gw)
-        check(f"caller leaves {when}: closed within 2 s, slot free", len(took) == free == 10,
-              f"{len(took)} closed, {free} free of 10, slowest {max(took, default=None)} s")
+        check(f"caller leaves {when}: closed within 2 s, slot free", len(took) == free == 10 and not early,
+              f"{len(took)} closed, {free} free of 10, {early} closed too early, "
+              f"{min(took, default=None)} to {max(took, default=None)} ms")
 
 
 ODD = {
@@ -405,7 +409,7 @@ async def failures(gw: Gateway, be: Backend) -> None:
              "chunked without its end": (raw(ok + JSON + b"Transfer-Encoding: chunked\r\n\r\n"
                                              + chunk(b"{")), down),
              "a bad chunk": (raw(ok + JSON + b"Transfer-Encoding: chunked\r\n\r\n" + chunk(b"{")
-                                 + b"zz\r\n"), down),
+                                 + ANSWER_MARK + b"\r\n"), down),
              "silence in the body": (silent(ok + JSON + b"Content-Length: 50\r\n\r\n{"), slow)}
     for stream in (True, False):
         for name, (script, wanted) in {**before, **after}.items():
@@ -508,6 +512,9 @@ def logs_clean(gw: Gateway, part: str) -> None:
     log = done.stdout + done.stderr
     check(f"no request content in the log, {part}", MARK not in log)
     note(f"tracebacks in the log, {part}", log.count("Traceback"))
+    note(f"errors ending them, {part}", sorted(set(re.findall(
+        r"(?m)^\s*\|?\s*((?:\w+\.)*\w*(?:Error|Timeout|Exception|Group)\b.*)$", log))))
+    note(f"answer bytes in the log, {part}", ANSWER_MARK.decode() in log)
 
 
 BAD = {"no host": "http://", "no host, with a path": "http:///v1", "no scheme": "localhost:1/v1",
