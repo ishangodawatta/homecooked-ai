@@ -75,6 +75,7 @@ class Stub(ThreadingHTTPServer):
 
     def __init__(self, mode: str = "script"):
         super().__init__((HOST, 0), StubHandler)
+        self.slow_title = False  # start the title, then stall, as a slow model would
         self.mode = mode  # script, stream (stall after some text) or silent (no answer)
         self.seen: list[dict] = []
         self.release = threading.Event()
@@ -159,6 +160,9 @@ class StubHandler(BaseHTTPRequestHandler):
         self.event({"role": "assistant", "content": ""})
         if kind == "title":
             self.event({"content": "Copy a word"})
+            if self.server.slow_title:
+                self.hold(entry, None)
+                return
             self.finish_stream("stop")
         elif kind == "step2":
             result = json.dumps([m for m in body["messages"] if m.get("role") == "tool"])
@@ -538,12 +542,14 @@ def refuse(root: Path, commands: list[str], code: str, clears: bool) -> None:
     rig.close()
 
 
-def stop(root: Path, commands: list[str], how: str, judged: bool) -> None:
+def stop(root: Path, commands: list[str], how: str, judged: bool,
+         slow_title: bool = False) -> None:
     for state in ("stream", "silent") + (() if judged else ("queued",)):
         for turn in range(1, 4):
             folder = root / f"{state}{turn}"
             folder.mkdir()
             rig = Rig(folder, commands, "stream" if state == "stream" else "silent")
+            rig.stub.slow_title = slow_title
             if state == "queued":
                 rig.hold_slot()
             agent = rig.agent(direct=True)
@@ -598,6 +604,9 @@ PARTS = {
     "wait-120": lambda r, c: wait(r, c, 120, False),
     "stop-ctrl-c": lambda r, c: stop(r, c, "ctrl-c", True),
     "stop-sigterm": lambda r, c: stop(r, c, "SIGTERM", True),
+    # Added after the first run, whose stub always finished a title at once.
+    "stop-ctrl-c-slow-title": lambda r, c: stop(r, c, "ctrl-c", True, True),
+    "stop-sigterm-slow-title": lambda r, c: stop(r, c, "SIGTERM", True, True),
     "stop-sigkill": lambda r, c: stop(r, c, "SIGKILL", False),
     "stop-queued": lambda r, c: stop(r, c, "ctrl-c", False),
     "timeout-never-clears": lambda r, c: refuse(r, c, "queue_timeout", False),

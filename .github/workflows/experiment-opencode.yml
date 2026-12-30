@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: experiment-opencode
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   OPENCODE_VERSION: "2.7.0"
@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [connect, wait-300, wait-120, stop-ctrl-c, stop-sigterm, stop-sigkill,
-               stop-queued, timeout-never-clears, timeout-clears, full-never-clears, full-clears]
+        # The other parts passed in the first run; see check.py for all of them.
+        part: [wait-300, stop-ctrl-c-slow-title, stop-sigterm-slow-title]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
