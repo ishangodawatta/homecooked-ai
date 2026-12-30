@@ -706,7 +706,11 @@ accepted it runs whether or not the caller stays connected.
 
 `status` is `queued`, `running`, `succeeded` or `failed`. When `failed`,
 `result` is null and `error` holds an [error object](#errors) with an extra
-`status` field giving the HTTP status the request would have had. Only the key
+`status` field giving the HTTP status the request would have had. If the backend
+gave no error object, or an answer that cannot be passed on as a JSON object
+(one that holds `NaN`, say, or is nested thousands of levels deep), `code` is
+`backend_error` and `status` is the backend's. If the gateway itself failed,
+`code` is `internal_error` and `status` is 500. Only the key
 that submitted a job can read it; other keys get 404. Results are kept in
 memory for `JOB_TTL_SECONDS` after the job finishes and are lost if the gateway
 restarts; after that the job returns 404 `job_not_found`. Poll every few
@@ -761,6 +765,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 408 | `invalid_request_error` | `upload_timeout` | The request body stopped arriving for 30 seconds, or took more than 5 minutes. | no |
 | 413 | `invalid_request_error` | `request_too_large` | Body larger than `MAX_BODY_MB`, or than `MAX_HELD_MB` once encoded for the model server. | no |
 | 429 | `rate_limit_error` | `rate_limit_exceeded` | The key passed its requests per minute. | yes |
+| 500 | `server_error` | `internal_error` | Only in a job's `error`: the gateway failed unexpectedly, for example because it could not open the lock file. | no |
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection, its address is not valid, or it sent a malformed response. | yes |
 | 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
 | 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
@@ -899,7 +904,8 @@ event over 1 MiB is relayed but not searched for counts.
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
 
-An unexpected failure gets an `error` line, for example when the backend breaks
+An unexpected failure gets an `error` line, for example when a background job
+fails for no documented reason, or when the backend breaks
 off a streamed answer. The caller's stream then ends without its proper end, and
 the request keeps its own line, with the status already sent:
 
