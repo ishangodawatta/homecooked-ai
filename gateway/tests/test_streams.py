@@ -1,4 +1,4 @@
-"""Streamed answers over real sockets, between the caller, gateway and backend.
+"""Answers over real sockets, between the caller, gateway and backend.
 
 A body made here must be finite and must await something between its pieces: a
 closed connection takes any number of writes at once, so an endless body that
@@ -7,16 +7,18 @@ never waits would run for ever.
 
 import asyncio
 import contextlib
+import gc
 import gzip
 import json
 import socket
+import tracemalloc
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import Response, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from conftest import serving, until
@@ -25,6 +27,7 @@ from homecooked_ai.server import Connection
 
 CHAT = "/v1/chat/completions"
 BODY = {"model": "m1", "messages": [], "stream": True}
+WHOLE = {**BODY, "stream": False}
 END = b"0\r\n\r\n"  # the last chunk of a whole answer
 
 
@@ -41,15 +44,19 @@ async def gateway(h, answer):
 
 
 @contextlib.asynccontextmanager
-async def raw_call(h, address):
-    """Send a streaming call and give a function that reads up to n bytes of the
-    answer. Unlike an HTTP client, it takes nothing until it is called."""
-    loop, url, body = asyncio.get_running_loop(), urlsplit(address), json.dumps(BODY).encode()
+async def raw_call(h, address, path=CHAT, body=BODY, key=None):
+    """Send a call, streaming unless `body` says otherwise, or a GET if it is None.
+    Gives a function that reads up to n bytes of the answer. Unlike an HTTP client,
+    it takes nothing until it is called."""
+    loop, url = asyncio.get_running_loop(), urlsplit(address)
+    method = "GET" if body is None else "POST"
+    body = b"" if body is None else json.dumps(body).encode()
     with socket.socket() as sock:
         sock.setblocking(False)
         await loop.sock_connect(sock, (url.hostname, url.port))
         await loop.sock_sendall(
-            sock, f"POST {CHAT} HTTP/1.1\r\nHost: gw\r\nAuthorization: Bearer {h.key('raw')}\r\n"
+            sock, f"{method} {path} HTTP/1.1\r\nHost: gw\r\n"
+                  f"Authorization: Bearer {key or h.key('raw')}\r\n"
                   f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
         assert await loop.sock_recv(sock, 12) == b"HTTP/1.1 200"
         yield lambda n: loop.sock_recv(sock, n)
@@ -91,26 +98,115 @@ async def test_caller_that_stops_reading_loses_its_slot(make, tmp_path, monkeypa
     assert "status=200" in line and "stream=true" in line and "SECRET" not in line
 
 
-async def test_slow_but_steady_reader_gets_it_all(h, monkeypatch):
+async def finished_job(h, key) -> str:
+    """Run a job to its end and give the path to collect it from."""
+    r = await h.client.post("/v1/jobs", json=WHOLE, headers=h.auth(key))
+    job = h.gw.jobs[r.json()["id"]]
+    await until(lambda: job.finished, timeout=10)
+    assert job.status == "succeeded"
+    return f"/v1/jobs/{job.id}"
+
+
+@pytest.mark.parametrize("job", [False, True])
+async def test_caller_that_stops_reading_does_not_keep_a_whole_answer(h, monkeypatch, job):
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.5)
+    size, key = 16 * 1024 * 1024, h.key()  # the buffers on the way hold a few MB at most
+
+    async def large(request: Request):
+        return JSONResponse({"text": "x" * size})
+
+    async with gateway(h, large) as (address, connections):
+        call = (await finished_job(h, key), None) if job else (CHAT, WHOLE)
+        tracemalloc.start()  # a job's result is kept on purpose, so count from here
+        try:
+            async with raw_call(h, address, *call, key) as read:
+                assert h.gw.scheduler.slots["backend"].running == 0
+                await until(lambda: not connections, timeout=5)
+                gc.collect()
+                assert tracemalloc.get_traced_memory()[0] < size / 4
+                # The caller can tell that the answer is not whole.
+                got = 0
+                with contextlib.suppress(ConnectionError):
+                    while chunk := await read(65536):
+                        got += len(chunk)
+                assert got < size
+        finally:
+            tracemalloc.stop()
+
+
+async def test_caller_that_leaves_during_a_whole_answer(h):
+    """It is noticed at once, not after WRITE_SECONDS."""
+    async def large(request: Request):
+        return Response(b"x" * 16 * 1024 * 1024)
+
+    async with gateway(h, large) as (address, connections):
+        async with raw_call(h, address, body=WHOLE) as read:
+            await read(65536)
+            assert connections
+        await until(lambda: not connections, timeout=5)
+    line, = h.log_lines
+    assert "status=200" in line and "stream=false" in line
+
+
+async def test_whole_answers_arrive_unchanged(h):
+    """Of sizes about the gateway's piece size, all on one connection."""
+    answer = b""
+
+    async def fixed(request: Request):
+        return Response(answer, status_code=400, media_type="application/x-any")
+
+    key = h.key()
+    async with gateway(h, fixed) as (address, connections), httpx.AsyncClient() as caller:
+        for size in (0, 1, 65535, 65536, 65537, 131072, 1_000_001):
+            answer = (bytes(range(256)) * (size // 256 + 1))[:size]
+            r = await caller.post(address + CHAT, json=WHOLE, headers=h.auth(key))
+            assert r.status_code == 400 and r.content == answer
+            assert r.headers["content-type"] == "application/x-any"
+            assert r.headers["content-length"] == str(size)
+            assert "transfer-encoding" not in r.headers
+            assert len(connections) == 1
+
+
+async def test_large_job_result_arrives_unchanged(h):
+    result, key = {"text": "\u00e9 x" * 100_000}, h.key()
+
+    async def large(request: Request):
+        return JSONResponse(result)
+
+    async with gateway(h, large) as (address, _), httpx.AsyncClient() as caller:
+        path = await finished_job(h, key)
+        r = await caller.get(address + path, headers=h.auth(key))
+    assert r.status_code == 200 and r.json()["result"] == result
+    assert r.headers["content-type"] == "application/json"
+    assert r.headers["content-length"] == str(len(r.content))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_slow_but_steady_reader_gets_it_all(h, monkeypatch, stream):
     """At 640 kB a second and a limit of 1 s, it would be cut off if one write
     could wait for 1 MB to be read, as with Linux's usual send buffer."""
     monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 1)
     size, piece = 4 * 1024 * 1024, bytes(range(256)) * 256
+    whole = piece * (size // len(piece) - 1) + piece[:-4] + b"LAST"
 
     async def long(request: Request):
+        if not stream:
+            return Response(whole)
+
         async def body():
             for _ in range(size // len(piece)):
                 yield piece
                 await asyncio.sleep(0)
         return StreamingResponse(body(), media_type="text/event-stream")
 
-    async with gateway(h, long) as (address, _), raw_call(h, address) as read:
-        got, tail = 0, b""
-        while tail != END and (chunk := await read(32 * 1024)):
-            got += len(chunk)
-            tail = (tail + chunk)[-len(END):]
+    async with (gateway(h, long) as (address, _),
+                raw_call(h, address, body={**BODY, "stream": stream}) as read):
+        answer, end = bytearray(), END if stream else b"LAST"
+        while not answer.endswith(end) and (chunk := await read(32 * 1024)):
+            answer += chunk
             await asyncio.sleep(0.05)
-        assert tail == END and got > size
+        assert answer.endswith(END if stream else b"\r\n\r\n" + whole)
+        assert len(answer) > size
 
 
 async def test_slow_model_does_not_end_the_stream(h, monkeypatch):
