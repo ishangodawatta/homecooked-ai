@@ -102,7 +102,7 @@ class Served:
 
 
 @contextlib.asynccontextmanager
-async def serve(tmp_path, config=""):
+async def serve(tmp_path, config="", **settings):
     """A backend and a gateway in front of it. `config` may name {backend}."""
     backend = Backend()
     server = await asyncio.start_server(backend.serve, "127.0.0.1", 0)
@@ -116,7 +116,7 @@ async def serve(tmp_path, config=""):
     gw = Served(port, KeyStore(str(tmp_path / "keys.json")), out)
     env = {"PATH": os.environ["PATH"], "GATEWAY_PORT": str(port), "BACKEND_URL": url,
            "KEYS_FILE": str(tmp_path / "keys.json"), "LOCK_FILE": str(tmp_path / "lock"),
-           "CONFIG_FILE": str(tmp_path / "config.toml"), "LOG_LEVEL": "debug"}
+           "CONFIG_FILE": str(tmp_path / "config.toml"), "LOG_LEVEL": "debug", **settings}
     with out.open("wb") as f:
         process = subprocess.Popen([sys.executable, "-m", "homecooked_ai.cli", "serve"],
                                    env=env, cwd=tmp_path, stdout=f, stderr=subprocess.STDOUT)
@@ -163,16 +163,22 @@ async def test_broken_stream_leaves_no_content_in_the_log(tmp_path, fault):
         assert re.search(r"type=httpx\S*\.\w+Error\b.* at=homecooked_ai/app\.py:\d+", error)
 
 
-BAD_ADDRESSES = ["http://localhost:port/v1", "http://127.0.0.1:99999/v1", "http://a..b/v1",
-                 "http://", "localhost:1/v1"]
+NOT_ASCII = "KEY-MARKER-\u00e9"
+# Address, key and the kind of exception, if it is one that no working server gives.
+BAD_BACKENDS = [("http://localhost:port/v1", "", "httpx.InvalidURL"),
+                ("http://127.0.0.1:99999/v1", "", "OverflowError"),
+                ("http://a..b/v1", "", ""),
+                ("http://", "", r"\S+"),
+                ("localhost:1/v1", "", "httpx.UnsupportedProtocol"),
+                ("{backend}", NOT_ASCII, "UnicodeEncodeError")]
 
 
-@pytest.mark.parametrize("url", BAD_ADDRESSES)
-async def test_mistyped_address_harms_no_other_backend(tmp_path, url):
-    config = "".join(f'[[backends]]\nname = "{name}"\nurl = "{at}"\n'
+@pytest.mark.parametrize("url, secret, kind", BAD_BACKENDS)
+async def test_mistyped_backend_harms_no_other(tmp_path, url, secret, kind):
+    config = "".join(f'[[backends]]\nname = "{name}"\nurl = "{at}"\napi_key_env = "{key}"\n'
                      f'[[models]]\nname = "{name}"\nbackend = "{name}"\n'
-                     for name, at in (("bad", url), ("good", "{backend}")))
-    async with serve(tmp_path, config) as (gw, backend):
+                     for name, at, key in (("bad", url, "BAD_KEY"), ("good", "{backend}", "NO_KEY")))
+    async with serve(tmp_path, config, BAD_KEY=secret) as (gw, backend):
         for stream in (False, True):
             answer = await gw.call({"model": "bad", "stream": stream})
             assert answer.startswith(b"HTTP/1.1 502"), (stream, gw.out.read_text())
@@ -180,7 +186,12 @@ async def test_mistyped_address_harms_no_other_backend(tmp_path, url):
             assert (error["type"], error["code"]) == ("server_error", "backend_unavailable")
         await gw.is_idle()
         assert [b["up"] for b in (await gw.status())["backends"]] == [False, True]
-        assert " error " not in gw.log()
+        assert "KEY-MARKER" not in gw.log() and url not in gw.log()
+        errors = [line for line in gw.log().splitlines() if " error " in line]
+        if kind:  # one from the health check, one from each call
+            assert len(errors) == 3
+            for line in errors:
+                assert re.search(rf" type={kind} .*at=homecooked_ai/app\.py:\d+", line), line
 
 
 async def test_backend_cookies_are_not_kept(tmp_path):
@@ -204,6 +215,73 @@ async def test_any_content_type_is_passed_on(tmp_path, stream):
         await gw.is_idle()
         assert answer.startswith(b"HTTP/1.1 200") and b"content-type: " + kind in answer
         assert " error " not in gw.log()
+
+
+DEEP = 100_000  # levels, far more than Python reads
+UNUSABLE_ANSWERS = {
+    "nested too deeply": b'{"a": "%s", "b": %s%s}' % (ANSWER, b"[" * DEEP, b"]" * DEEP),
+    "not a number": b'{"a": "%s", "b": NaN}' % ANSWER,
+    "half a character": b'{"a": "%s", "b": "\\ud800"}' % ANSWER,
+}
+
+
+async def finished_job(gw: Served) -> dict:
+    """The job left by a new submission, once it has ended."""
+    answer = await gw.call({"model": "m1"}, path="/v1/jobs")
+    assert answer.startswith(b"HTTP/1.1 202")
+    path = "/v1/jobs/" + json.loads(answer.partition(b"\r\n\r\n")[2])["id"]
+    for _ in range(100):
+        answer = await gw.call(path=path)
+        assert answer.startswith(b"HTTP/1.1 200"), gw.out.read_text()
+        job = json.loads(answer.partition(b"\r\n\r\n")[2])
+        if job["finished"]:
+            break
+        await asyncio.sleep(0.02)
+    assert job["status"] in ("succeeded", "failed")
+    return job
+
+
+def whole(body: bytes, status=b"200 OK") -> bytes:
+    return (b"HTTP/1.1 %s\r\nContent-Type: application/json\r\nConnection: close\r\n"
+            b"Content-Length: %d\r\n\r\n%s" % (status, len(body), body))
+
+
+@pytest.mark.parametrize("fault", UNUSABLE_ANSWERS)
+@pytest.mark.parametrize("status", [200, 500])
+async def test_job_ends_whatever_the_answer(tmp_path, fault, status):
+    body = UNUSABLE_ANSWERS[fault]
+    if status == 500:
+        body = b'{"error": %s}' % body
+    async with serve(tmp_path) as (gw, backend):
+        backend.answer = whole(body, b"%d X" % status)
+        job = await finished_job(gw)
+        assert job["status"] == "failed" and job["result"] is None
+        assert (job["error"]["code"], job["error"]["status"]) == ("backend_error", status)
+        await gw.is_idle()
+        error, = [line for line in gw.log().splitlines() if " error " in line]
+        assert " at=homecooked_ai/app.py:" in error
+        # A caller who waits for the answer gets it as it is.
+        assert (await gw.call({"model": "m1"})).endswith(body)
+        backend.answer = whole(b"{}")
+        assert (await finished_job(gw))["status"] == "succeeded"
+        gw.log()
+
+
+async def test_job_ends_if_it_cannot_start(tmp_path):
+    lock = tmp_path / "lock"
+    async with serve(tmp_path) as (gw, backend):
+        backend.answer = whole(b"{}")
+        lock.unlink()
+        lock.mkdir()  # cannot be opened as a file
+        job = await finished_job(gw)
+        assert job["status"] == "failed" and job["started"] is None
+        assert (job["error"]["code"], job["error"]["status"]) == ("internal_error", 500)
+        await gw.is_idle()
+        error, = [line for line in gw.log().splitlines() if " error " in line]
+        assert " type=IsADirectoryError errno=EISDIR " in error
+        assert " at=homecooked_ai/scheduler.py:" in error
+        lock.rmdir()
+        assert (await finished_job(gw))["status"] == "succeeded"
 
 
 def test_nothing_else_writes_exception_text():
