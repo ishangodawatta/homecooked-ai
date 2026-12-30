@@ -46,9 +46,10 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
-# What sending to a backend raises if it cannot be reached. The last three are for
-# a mistyped address, of which httpx checks only a part.
-UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError)
+# What sending to a backend raises if it cannot be reached. All but the first are for
+# a mistyped address, of which httpx checks only a part. A port over 65535 gives an
+# OverflowError, in a group if it comes from connecting.
+UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, ExceptionGroup)
 
 
 @dataclass
