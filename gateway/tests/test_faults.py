@@ -207,7 +207,7 @@ def test_nothing_else_writes_exception_text():
     """Whatever fails in the process `serve` runs: a task nobody waits for, a
     callback, a finaliser, a library's log message."""
     code = """if True:
-        import asyncio, gc, logging, uvicorn
+        import asyncio, errno, gc, logging, uvicorn
         from homecooked_ai.cli import main
 
         async def fail():
@@ -227,7 +227,7 @@ def test_nothing_else_writes_exception_text():
             await asyncio.sleep(0)
             Finaliser()
             logging.getLogger("uvicorn.error").error("Failed: %s", "ANSWER-MARKER")
-            logging.getLogger("uvicorn.error").error(OSError(98, "ANSWER-MARKER"))
+            logging.getLogger("uvicorn.error").error(OSError(errno.EADDRINUSE, "ANSWER-MARKER"))
 
         def run(app, **options):  # instead of serving: set up the log as uvicorn does
             uvicorn.Config(app, **options)

@@ -898,6 +898,19 @@ event over 1 MiB is relayed but not searched for counts.
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
 
+An unexpected failure gets an `error` line, for example when the backend breaks
+off a streamed answer. The caller's stream then ends without its proper end, and
+the request keeps its own line, with the status already sent:
+
+```text
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx.RemoteProtocolError raised=_transports/default.py:118 at=homecooked_ai/app.py:530
+```
+
+`source` is the part that reported it, `type` the kind of exception (with its
+`errno` name if it has one), `at` the last place in the gateway's code and
+`raised` where the exception came from. The message and the traceback are left
+out, because they can quote a request or an answer.
+
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.
 

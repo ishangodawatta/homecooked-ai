@@ -105,6 +105,10 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 One line per request, including refused ones: time, path, key name, model,
 status, queue wait, run time and sizes. Never prompts, images or outputs.
 
+Python and the web server log through the same place (`capture` in
+[logs.py](../gateway/homecooked_ai/logs.py)), which keeps the kind of an exception
+and places in the code but never its text, as that can quote a request or an answer.
+
 ## CLI
 
 `homecooked-ai keys add NAME [--models ...] [--rpm N] [--priority N]` prints a
