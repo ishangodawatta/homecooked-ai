@@ -752,7 +752,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 
 | Status | `type` | `code` | When | `Retry-After` |
 |---|---|---|---|---|
-| 400 | `invalid_request_error` | `invalid_request` | Body is not valid JSON, `model` is missing, or `stream` is true on `/v1/jobs`. | no |
+| 400 | `invalid_request_error` | `invalid_request` | Body is not valid JSON or is nested too deeply (thousands of levels), `model` is missing, or `stream` is true on `/v1/jobs`. | no |
 | 401 | `invalid_request_error` | `invalid_api_key` | Key missing, unknown or revoked. | no |
 | 403 | `permission_error` | `model_not_allowed` | The key may not use this model. | no |
 | 404 | `invalid_request_error` | `model_not_found` | No backend offers this model. | no |
