@@ -1,0 +1,100 @@
+# Temporary: compares two versions of the HTTP client library. Not for main.
+name: Experiment
+
+on:
+  push:
+    branches: [orchestrator/homecooked-ai-19/httpx2]
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 7817b32
+  UV: "0.11.7"
+
+jobs:
+  lock:
+    name: Lock file
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      current: ${{ steps.lock.outputs.current }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: false
+      - id: lock
+        working-directory: gateway
+        run: |
+          if uv lock --check; then echo current=true >> "$GITHUB_OUTPUT"; else
+            uv lock
+            sha256sum uv.lock
+            echo "LOCK $(gzip -9n < uv.lock | base64 -w0)"
+          fi
+          git diff "$BASELINE" -- uv.lock pyproject.toml
+          git diff --stat "$BASELINE" -- . ../tests
+
+  existing:
+    name: ${{ matrix.test }}, ${{ matrix.version }}, ${{ matrix.round }}
+    needs: lock
+    if: needs.lock.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [unit, image, lock, exposure, refusal]
+        version: [old, new]
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - if: matrix.version == 'old'
+        run: git checkout --quiet "$BASELINE"
+      - if: matrix.test == 'unit'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: false
+      - if: matrix.test == 'unit'
+        working-directory: gateway
+        run: uv run --locked pytest -q
+      - if: matrix.test != 'unit' && matrix.test != 'image'
+        run: docker build --quiet --tag homecooked-ai-gateway:local gateway
+      - if: matrix.test != 'unit'
+        run: python3 "tests/gateway_${{ matrix.test }}_test.py"
+
+  probe:
+    name: Probe, ${{ matrix.round }}
+    needs: lock
+    if: needs.lock.outputs.current == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          git worktree add --quiet --detach ../old "$BASELINE"
+          docker build --quiet --tag gateway-old:local ../old/gateway
+          docker build --quiet --tag gateway-new:local gateway
+      - name: Old version
+        run: python3 experiment/probe.py ../old gateway-old:local old.json
+      - name: New version
+        run: python3 experiment/probe.py . gateway-new:local new.json
+      - name: Compare
+        run: python3 experiment/compare.py old.json new.json
