@@ -923,6 +923,9 @@ gets an `error` line at each call that needs it, beside the request's own line
 with `status=502`, and one from the health check. A backend that is only down
 gets none.
 
+If a line cannot be written, because the disk is full for example, it is lost and
+the request goes on.
+
 Logs never contain prompts, images, outputs or keys, at any `LOG_LEVEL`.
 `LOG_FORMAT=json` gives the same fields as one JSON object per line.
 

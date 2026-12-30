@@ -3,6 +3,7 @@ outputs or keys."""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -29,7 +30,9 @@ class Log:
         else:
             parts = [f"{k}={v}" for k, v in fields.items() if v is not None]
             line = " ".join([now, level, event, *parts])
-        print(line, file=self.stream, flush=True)
+        # A full disk or a closed pipe must not fail the request being logged.
+        with contextlib.suppress(OSError, ValueError):
+            print(line, file=self.stream, flush=True)
 
 
 PACKAGE = str(Path(__file__).parent)
