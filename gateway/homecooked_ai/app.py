@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import secrets
 import time
 from collections import defaultdict, deque
@@ -101,6 +102,7 @@ class Prepared:
     stream: bool  # pass the answer on as it arrives
     endpoint: Endpoint
     content_type: str  # of `body`
+    end: float = math.inf  # by the event loop's clock, when its run must end; see admit()
 
 
 @dataclass
@@ -266,10 +268,12 @@ class Gateway:
         """Wait for a slot and the host lock. Returns the time waited, in seconds.
         If this fails there is nothing to finish(): the request is discarded."""
         try:
-            return await self.take_turn(p)
+            waited = await self.take_turn(p)
         except BaseException:
             p.share.release()
             raise
+        p.end = asyncio.get_running_loop().time() + self.settings.max_run
+        return waited
 
     async def take_turn(self, p: Prepared) -> float:
         start = time.monotonic()
@@ -313,8 +317,9 @@ class Gateway:
 
     async def send(self, p: Prepared) -> httpx.Response:
         try:
-            return await self.client.send(self.backend_request(p), stream=True)
-        except httpx.TimeoutException:
+            async with asyncio.timeout_at(p.end):
+                return await self.client.send(self.backend_request(p), stream=True)
+        except (TimeoutError, httpx.TimeoutException):
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
         except UNREACHABLE as e:
@@ -328,8 +333,9 @@ class Gateway:
         """Run a non-streaming request after admit(). Returns status, body, type."""
         upstream = await self.send(p)
         try:
-            content = await upstream.aread()
-        except httpx.TimeoutException:
+            async with asyncio.timeout_at(p.end):
+                content = await upstream.aread()
+        except (TimeoutError, httpx.TimeoutException):
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
         except httpx.HTTPError:
@@ -453,10 +459,14 @@ class TimedWrites:
             try:
                 async with asyncio.timeout(WRITE_SECONDS):
                     await send(message)
-            except TimeoutError:
+            except (TimeoutError, asyncio.CancelledError) as e:
                 # The answer is left without its end, so it cannot pass for a whole one.
+                # Cancelled here, at the limit on the run say, the caller was not
+                # reading either, and nothing would time it from now on.
                 if drop := scope.get("state", {}).get("drop_connection"):
                     drop()
+                if isinstance(e, asyncio.CancelledError):
+                    raise
                 raise CallerStalled from None
 
         async def timed_send(message: Message) -> None:
@@ -477,6 +487,8 @@ class TimedWrites:
 
 class RelayResponse(StreamingResponse):
     """A StreamingResponse that awaits `cleanup` once when it ends, however it ends.
+    At `end`, by the event loop's clock, it stops with TimeoutError. The web server
+    then closes the connection, as for any error once an answer has begun.
 
     A `finally` inside the streamed generator is not enough: if the caller
     leaves before the first chunk is asked for, the generator never starts, and
@@ -484,13 +496,14 @@ class RelayResponse(StreamingResponse):
     """
 
     def __init__(self, content: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[None]],
-                 **kwargs):
+                 end: float, **kwargs):
         super().__init__(content, **kwargs)
-        self.cleanup = cleanup
+        self.cleanup, self.end = cleanup, end
 
     async def __call__(self, scope, receive, send) -> None:
         try:
-            await super().__call__(scope, receive, send)
+            async with asyncio.timeout_at(self.end):
+                await super().__call__(scope, receive, send)
         finally:
             await self.cleanup()
 
@@ -578,7 +591,7 @@ def build_app(gw: Gateway, poll: bool = True,
                 usage.end_line()
                 gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
 
-        return RelayResponse(relay(), cleanup, status_code=upstream.status_code,
+        return RelayResponse(relay(), cleanup, p.end, status_code=upstream.status_code,
                              media_type=content_type(upstream, "text/event-stream"),
                              headers=headers)
 

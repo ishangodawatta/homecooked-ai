@@ -511,7 +511,8 @@ tell them apart.
 | `BACKEND_URL` | `http://127.0.0.1:11434/v1` | OpenAI-compatible base URL of the model server, including `/v1`, as the gateway container sees it. On macOS setup writes `host.docker.internal` for a server on the Mac. Ignored when `config.toml` has `[[backends]]`. |
 | `BACKEND_API_KEY` | empty | Key sent to the backend, if it needs one. |
 | `CORS_ORIGINS` | empty | Web pages allowed to call the API from a browser, as exact origins separated by commas, for example `https://receipts.example.com`. Empty: none. No wildcards. See [Calling from a web page](#calling-from-a-web-page). |
-| `BACKEND_TIMEOUT_SECONDS` | `900` | Longest one backend call may run before 504. |
+| `BACKEND_TIMEOUT_SECONDS` | `900` | Longest the backend may send nothing during a call, before 504. Anything it sends starts this time again. |
+| `MAX_RUN_SECONDS` | empty | Longest one backend call may run in all, even if data keeps coming, before 504 or, once a stream has begun, before it is cut short. Time in the queue does not count. Empty: 1800, or `BACKEND_TIMEOUT_SECONDS` if that is larger. A number below 1 is an error, and the gateway does not start. See [Limits](#limits). |
 | `MAX_CONCURRENCY` | `1` | Jobs run at once on each backend (unless `config.toml` sets `concurrency`). |
 | `MAX_QUEUE` | `32` | Jobs that may wait, across all backends. Beyond this: 503 `queue_full`. |
 | `MAX_WAIT_SECONDS` | `300` | Longest a job may wait for its turn, including waiting for the lock file. Beyond this: 503 `queue_timeout`. |
@@ -645,8 +646,9 @@ with gzip or deflate all the same, it is decompressed. Cookies a backend sets ar
 not kept, so they cannot reach the backend with another caller's request.
 
 A streaming request holds its slot until the stream ends or the caller
-disconnects, or takes none of the answer for 30 seconds while more is ready (see
-[Limits](#limits)). Nothing is sent while the request waits in the queue.
+disconnects, takes none of the answer for 30 seconds while more is ready, or the
+call has run for `MAX_RUN_SECONDS` (see [Limits](#limits)). Nothing is sent while
+the request waits in the queue.
 
 ### `POST /v1/responses`
 
@@ -769,7 +771,7 @@ Errors use the OpenAI error shape, so SDKs raise their usual exceptions:
 | 502 | `server_error` | `backend_unavailable` | The backend refused the connection, its address is not valid, or it sent a malformed response. | yes |
 | 503 | `server_error` | `queue_full` | `MAX_QUEUE` jobs are already waiting, or requests already hold `MAX_HELD_MB`. | yes |
 | 503 | `server_error` | `queue_timeout` | The job waited `MAX_WAIT_SECONDS` without starting. | yes |
-| 504 | `server_error` | `backend_timeout` | The backend took longer than `BACKEND_TIMEOUT_SECONDS`. | no |
+| 504 | `server_error` | `backend_timeout` | The backend sent nothing for `BACKEND_TIMEOUT_SECONDS`, or the call ran for `MAX_RUN_SECONDS`. | no |
 
 `Retry-After` is in seconds: for 429, until the key's window has room; for 502
 and 503, an estimate from recent run times.
@@ -826,7 +828,8 @@ shares one lock.
 | Jobs waiting | `MAX_QUEUE` | 503 `queue_full` |
 | Request bodies held at once, all callers together | `MAX_HELD_MB` | 503 `queue_full` |
 | Time waiting | `MAX_WAIT_SECONDS` | 503 `queue_timeout` |
-| Time running | `BACKEND_TIMEOUT_SECONDS` | 504 |
+| Time running without data from the backend | `BACKEND_TIMEOUT_SECONDS` | 504 `backend_timeout`, or the stream is cut short |
+| Time running in all | `MAX_RUN_SECONDS` | 504 `backend_timeout`, or the stream is cut short |
 | Jobs running per backend | `concurrency`, `MAX_CONCURRENCY` | the queue |
 
 Rate limits count requests over a sliding 60-second window, kept in memory.
@@ -853,6 +856,16 @@ After 30 seconds without data, or 5 minutes in all, the gateway drops the body,
 answers 408 and closes the connection. A 20 MiB body needs about 0.6 Mbit/s to
 arrive in time.
 
+A model that repeats itself without end, or a backend that only sends keep-alives,
+must not hold a slot for ever. `MAX_RUN_SECONDS` limits each call from when it gets
+its slot (and the lock) until its answer has all arrived or, if it is streamed, has
+been passed on. The gateway then closes its connection to the backend and frees the
+slot. The caller gets 504 `backend_timeout`, and a background job fails with the same
+code. Once a stream has begun, its status has already been sent, so the gateway closes
+the connection instead: the answer is cut short, without the end that marks a whole
+one. `BACKEND_TIMEOUT_SECONDS` cuts a stream short in the same way. For answers that
+need longer, raise `MAX_RUN_SECONDS`.
+
 A streaming caller that stops reading but stays connected must not hold its slot
 and the lock for ever either. Once the buffers on the way are full and the caller
 takes nothing for 30 seconds, the gateway closes the connection and frees the
@@ -866,8 +879,8 @@ that fits in the buffers on the way, up to a few hundred kilobytes, is never cut
 off: it counts as sent, though the caller may not have read it.
 
 On a direct connection, a caller that reads slowly but steadily, at about 10 kB a
-second or more, is not cut off. A front door (Tailscale or Cloudflare) has buffers
-of its own, which it may refill only now and then, so the speed needed can be
+second or more, is not cut off by this limit. A front door (Tailscale or
+Cloudflare) has buffers of its own, which it may refill only now and then, so the speed needed can be
 higher there. That matters only for answers of roughly a megabyte or more;
 ordinary chat answers are too small to be affected.
 
@@ -905,8 +918,9 @@ event over 1 MiB is relayed but not searched for counts.
 caller receives it.
 
 An unexpected failure gets an `error` line, for example when a background job
-fails for no documented reason, or when the backend breaks
-off a streamed answer. The caller's stream then ends without its proper end, and
+fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
+(`type=TimeoutError` for `MAX_RUN_SECONDS`, `type=httpx.ReadTimeout` for
+`BACKEND_TIMEOUT_SECONDS`). The caller's stream then ends without its proper end, and
 the request keeps its own line, with the status already sent:
 
 ```text
@@ -921,7 +935,8 @@ out, because they can quote a request or an answer.
 A backend address or key that cannot be used, such as one with a mistyped port,
 gets an `error` line at each call that needs it, beside the request's own line
 with `status=502`, and one from the health check. A backend that is only down
-gets none.
+gets none. A backend host name that cannot be found is treated as a backend that is
+down, so it gets no `error` line either.
 
 If a line cannot be written, because the disk is full for example, it is lost and
 the request goes on.
