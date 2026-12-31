@@ -1,0 +1,34 @@
+# Temporary: makes the lock file on a runner. Not for main.
+name: Experiment
+
+on:
+  push:
+    branches: [orchestrator/homecooked-ai-24/ollama-test]
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: e00aabcd35993ed6a1db8af255b7b332c7406ab4
+
+jobs:
+  lock:
+    name: Lock file
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.11.7"
+          python-version: "3.12"
+          enable-cache: false
+      - working-directory: gateway
+        run: |
+          uv lock
+          sha256sum uv.lock
+          echo "LOCK $(gzip -9n < uv.lock | base64 -w0)"
+          git diff "$BASELINE" -- uv.lock
