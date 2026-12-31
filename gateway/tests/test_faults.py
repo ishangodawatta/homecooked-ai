@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -128,6 +129,7 @@ async def serve(tmp_path, config="", **settings):
     with out.open("wb") as f:
         process = subprocess.Popen([sys.executable, "-m", "homecooked_ai.cli", "serve"],
                                    env=env, cwd=tmp_path, stdout=f, stderr=subprocess.STDOUT)
+    gw.process = process
     try:
         async with asyncio.timeout(10):
             while True:
@@ -225,6 +227,34 @@ async def test_any_content_type_is_passed_on(tmp_path, stream):
         await gw.is_idle()
         assert answer.startswith(b"HTTP/1.1 200") and b"content-type: " + kind in answer
         assert " error " not in gw.log()
+
+
+@pytest.mark.parametrize("forced", [False, True])
+async def test_shutdown_while_a_whole_answer_is_sent(tmp_path, forced):
+    """It waits for the caller to read on, unless it is interrupted a second time."""
+    body = ANSWER * 1024 * 1024  # the buffers on the way hold a few MB at most
+    async with serve(tmp_path) as (gw, backend), asyncio.timeout(20):
+        backend.answer = whole(body)
+        reader, writer = await asyncio.open_connection("127.0.0.1", gw.port)
+        writer.write(f"POST {CHAT} HTTP/1.1\r\nHost: gw\r\nAuthorization: Bearer {gw.keys[0]}\r\n"
+                     "Content-Length: 15\r\n\r\n".encode() + b'{"model": "m1"}')
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+        await gw.is_idle()  # the slot does not wait for the caller
+        gw.process.send_signal(signal.SIGINT)
+        with contextlib.suppress(ConnectionError):
+            while True:  # until it takes no new connections
+                (await asyncio.open_connection("127.0.0.1", gw.port))[1].close()
+                await asyncio.sleep(0.02)
+        if forced:
+            gw.process.send_signal(signal.SIGINT)
+        else:
+            assert await reader.readexactly(len(body)) == body
+        await asyncio.to_thread(gw.process.wait, 10)
+        writer.close()
+        line, = [line for line in gw.log().splitlines() if " request " in line]
+        assert "status=200 stream=false" in line
+        sent = int(re.search(r" bytes_out=(\d+)", line)[1])
+        assert 0 < sent < len(body) if forced else sent == len(body)
 
 
 DEEP = 100_000  # levels, far more than Python reads
