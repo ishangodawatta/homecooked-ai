@@ -1,5 +1,6 @@
-# Temporary: makes the lock file on a runner. Not for main.
-name: Experiment
+# Temporary: the gateway in front of a real Ollama, with httpx (main) and with
+# HTTPX2 (the pull request). See experiment/PASS_RULE.md. Not for main.
+name: Ollama comparison
 
 on:
   push:
@@ -9,26 +10,49 @@ permissions:
   contents: read
 
 env:
-  BASELINE: e00aabcd35993ed6a1db8af255b7b332c7406ab4
+  OLD: e00aabcd35993ed6a1db8af255b7b332c7406ab4
+  NEW: 478c70fd109c673a24680fb6ed50b3c44fcbb6e6
+  OLLAMA: ollama/ollama:0.32.5@sha256:4dea9fb511947e24a84237bb636b0203abcb2ff0d3fbc7b4ff865deb91362131
+  MODEL: qwen2.5:0.5b
+  MODEL_DIGEST: a8b0c51577010a279d933d14c2a8ab4b268079d44c5c8830c0a93900f1827c67
 
 jobs:
-  lock:
-    name: Lock file
+  round:
+    name: Round ${{ matrix.round }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {round: 1, order: old new}
+          - {round: 2, order: new old}
+          - {round: 3, order: old new}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          version: "0.11.7"
-          python-version: "3.12"
-          enable-cache: false
-      - working-directory: gateway
+      - name: Build both images and start Ollama
         run: |
-          uv lock
-          sha256sum uv.lock
-          echo "LOCK $(gzip -9n < uv.lock | base64 -w0)"
-          git diff "$BASELINE" -- uv.lock
+          docker pull --quiet "$OLLAMA" &
+          git worktree add --quiet --detach ../old "$OLD"
+          git worktree add --quiet --detach ../new "$NEW"
+          docker build --quiet --tag gateway-old:local ../old/gateway
+          docker build --quiet --tag gateway-new:local ../new/gateway
+          wait $!
+          docker run --detach --name ollama --network host \
+            --env OLLAMA_HOST=127.0.0.1:11434 --env OLLAMA_KEEP_ALIVE=30m "$OLLAMA"
+          curl --silent --fail --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:11434/api/version
+          docker exec ollama ollama pull "$MODEL" 2>&1 | tail -1
+          curl --silent http://127.0.0.1:11434/api/tags | tee tags.json
+          jq --exit-status --arg d "$MODEL_DIGEST" '.models | length == 1 and .[0].digest == $d' tags.json
+          nproc; docker version --format '{{.Server.Version}}'
+      - name: Both images, one after the other
+        run: |
+          for which in ${{ matrix.order }}; do
+            echo "=== $which"
+            python3 experiment/ollama_probe.py "gateway-$which:local" "$which.json"
+          done
+      - name: Compare
+        run: python3 experiment/compare.py old.json new.json
