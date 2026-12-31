@@ -867,6 +867,10 @@ the connection instead: the answer is cut short, without the end that marks a wh
 one. `BACKEND_TIMEOUT_SECONDS` cuts a stream short in the same way. For answers that
 need longer, raise `MAX_RUN_SECONDS`.
 
+If you set `BACKEND_TIMEOUT_SECONDS` above 1800 and leave `MAX_RUN_SECONDS` empty,
+the same figure is also the limit on the whole call. If answers may run for longer
+than that, set `MAX_RUN_SECONDS` higher.
+
 A streaming caller that stops reading but stays connected must not hold its slot
 and the lock for ever either. Once the buffers on the way are full and the caller
 takes nothing for 30 seconds, the gateway closes the connection and frees the
