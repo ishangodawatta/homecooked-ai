@@ -446,6 +446,9 @@ class TimedWrites:
     Every answer is written in pieces of at most WRITE_BYTES, and each write is
     timed by itself: the whole may take any time. Only writes are timed, so a slow
     backend does not count against the caller.
+
+    When the answer has ended, however it did, `request.state.when_sent` is called,
+    if set, with how much of the body the caller's connection took.
     """
 
     def __init__(self, app: ASGIApp):
@@ -454,8 +457,10 @@ class TimedWrites:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
+        sent = 0
 
         async def write(message: Message) -> None:
+            nonlocal sent
             try:
                 async with asyncio.timeout(WRITE_SECONDS):
                     await send(message)
@@ -468,6 +473,9 @@ class TimedWrites:
                 if isinstance(e, asyncio.CancelledError):
                     raise
                 raise CallerStalled from None
+            # The web server takes writes for a lost connection too, and drops them.
+            if scope.get("state", {}).get("connected", lambda: True)():
+                sent += len(message.get("body", b""))
 
         async def timed_send(message: Message) -> None:
             body = message.get("body", b"")
@@ -476,6 +484,7 @@ class TimedWrites:
             for start in range(0, len(body), WRITE_BYTES):
                 await write({"type": "http.response.body", "more_body": True,
                              "body": body[start:start + WRITE_BYTES]})
+                await asyncio.sleep(0)  # let the server see if that write failed
             # An end of its own, so that the last piece is waited for too.
             await write({**message, "body": b""})
 
@@ -483,6 +492,9 @@ class TimedWrites:
             await self.app(scope, receive, timed_send)
         except CallerStalled:
             await asyncio.sleep(0)  # let the server see that the connection is gone
+        finally:
+            if when_sent := scope.get("state", {}).get("when_sent"):
+                when_sent(sent)
 
 
 class RelayResponse(StreamingResponse):
@@ -551,8 +563,9 @@ def build_app(gw: Gateway, poll: bool = True,
                 raise
             ran = time.monotonic() - started
             await gw.finish(p, ran)
-            gw.log_request(rid, p, key, status, wait, ran, len(content),
-                           token_counts(content))
+            p.body = b""  # not to be kept until the caller has read the answer
+            request.state.when_sent = partial(gw.log_request, rid, p, key, status, wait, ran,
+                                              tokens=token_counts(content))
             return Response(content, status_code=status, media_type=ctype, headers=headers)
 
         try:

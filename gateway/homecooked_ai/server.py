@@ -19,5 +19,7 @@ class Connection(AutoHTTPProtocol):
         sock = transport.get_extra_info("socket")
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
         # For TimedWrites, as request.state. Closing would wait for the caller
-        # to take what is still unsent; this drops it.
-        self.app_state = {**self.app_state, "drop_connection": transport.abort}
+        # to take what is still unsent; this drops it. uvicorn keeps the open
+        # connections in a set.
+        self.app_state = {**self.app_state, "drop_connection": transport.abort,
+                          "connected": lambda: self in self.connections}
