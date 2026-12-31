@@ -22,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from conftest import serving, until
+from conftest import Caller, serving, until
 from homecooked_ai import app as gateway_app
 from homecooked_ai.server import Connection
 
@@ -164,6 +164,17 @@ async def test_caller_that_leaves_during_a_whole_answer(h):
             assert h.gw.scheduler.slots["backend"].running == 0  # nor does it wait for this
         await until(lambda: not connections, timeout=5)
         assert 0 < await whole_answer_line(h) < size
+
+
+async def test_whole_answer_that_is_cancelled(h):
+    """As when the gateway's event loop is stopped."""
+    caller = Caller(h, CHAT, h.key(), WHOLE, stall="http.response.body")
+    await until(lambda: caller.status == 200)
+    assert h.gw.scheduler.slots["backend"].running == 0
+    caller.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller.task
+    assert await whole_answer_line(h) == 0
 
 
 async def test_whole_answers_arrive_unchanged(h):
