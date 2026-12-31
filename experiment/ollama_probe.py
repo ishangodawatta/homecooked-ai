@@ -23,13 +23,19 @@ MODEL = "qwen2.5:0.5b"
 OLLAMA, RECORDER = 11434, 18000
 KEY = "hck_" + secrets.token_urlsafe(32)
 SHORT = "Marker-Heron: name three colours of the rainbow in one short sentence."
-LONG = "Marker-Otter: write the whole numbers from 1 to 3000, separated by spaces. Do not stop early."
+LONG = "Marker-Otter: fill in every field with a short made-up sentence."
 WEATHER = "Marker-Finch: what is the weather in Paris? Use the tool."
 TOOLS = [{"type": "function", "function": {
     "name": "get_weather", "description": "Current weather in a city",
     "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
                    "required": ["city"]}}}]
 FIXED = {"temperature": 0, "seed": 7}
+# The model would stop early by itself. It cannot before all of these are written.
+FIELDS = [f"field_{n:03}" for n in range(300)]
+ENDLESS = {"max_tokens": 4000, "response_format": {"type": "json_schema", "json_schema": {
+    "name": "fields", "strict": True, "schema": {
+        "type": "object", "properties": {f: {"type": "string"} for f in FIELDS},
+        "required": FIELDS}}}}
 results: dict[str, bool] = {}
 notes: dict[str, object] = {}
 answers: list[str] = []  # text that must not be in the log
@@ -283,7 +289,7 @@ class Cores:
 
 
 def long_stream(port: int) -> Call:
-    return Call(port, CHAT, chat(LONG, stream=True, max_tokens=4000))
+    return Call(port, CHAT, chat(LONG, stream=True, **ENDLESS))
 
 
 def pieces(n: int):
@@ -292,9 +298,14 @@ def pieces(n: int):
 
 def as_sent(call: Call) -> bool:
     sent = recorder.last
-    return (sent is not None and sent.whole and call.got.whole and call.got.status == sent.status
-            and call.got.body == sent.body
-            and call.got.headers.get("content-type") == sent.headers.get("content-type"))
+    if sent is None:
+        return False
+    types = tuple(x.headers.get("content-type") for x in (sent, call.got))
+    notes[f"content-type, Ollama's and ours, stream={bool(call.events())}"] = types
+    print(f"  whole: {sent.whole}, {call.got.whole}; status: {sent.status}, {call.got.status}; "
+          f"body: {len(sent.body)}, {len(call.got.body)} bytes; content-type: {types}")
+    return (sent.whole and call.got.whole and call.got.status == sent.status
+            and call.got.body == sent.body)
 
 
 # --- The checks ------------------------------------------------------------------
@@ -361,7 +372,8 @@ def travels(gw: Gateway) -> None:
 
 def leaving(gw: Gateway) -> None:
     call = long_stream(OLLAMA).read(lambda c: c.times and time.monotonic() - c.started > 10)
-    check("caller leaves", not call.got.whole and call.took > 10, "control still streams after 10 s")
+    check("caller leaves", not call.got.whole and call.took > 10,
+          f"control: {len(call.times)} pieces in {call.took:.1f} s, ended: {call.got.whole}")
     call.leave()
     time.sleep(1)
     cores, before = Cores(), ended()
@@ -398,7 +410,7 @@ def limit(folder: Path) -> None:
         check("MAX_RUN_SECONDS, stream", len(lines) == 1 and " type=TimeoutError " in lines[0], lines)
         call = gw.post(chat())
         check("MAX_RUN_SECONDS, stream", call.got.status == 200 and call.text(), "next call")
-        call = gw.post(chat(LONG, max_tokens=4000))
+        call = gw.post(chat(LONG, **ENDLESS))
         check("MAX_RUN_SECONDS, whole", (call.got.status, call.code()) == (504, "backend_timeout")
               and 3 <= call.took <= 4.5, f"{call.got.status} after {call.took:.2f} s")
         log_is_clean(gw)

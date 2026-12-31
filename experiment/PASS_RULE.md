@@ -39,3 +39,15 @@ a recorder between the two. All other checks go to Ollama directly.
 | `MAX_RUN_SECONDS=3` mid-stream | text arrives, then the stream ends without its proper end 3 to 4.5 s after the request; the slot is free and Ollama has ended the request within 5 s; one `TimeoutError` line in the log; the next call works |
 | `MAX_RUN_SECONDS=3`, whole answer | 504 `backend_timeout` after 3 to 4.5 s |
 | log | no key, no prompt, no 16 characters in a row from any answer, no traceback; every line is a `start`, `request`, `job` or `error` line |
+
+## Corrections to the test, after run 53048246195
+
+Four checks failed in all three rounds with both images, so all rounds run again.
+The table above has not changed.
+
+- **"As sent", for streams.** The test also compared the `content-type` header,
+  which the rule does not ask for. It now compares the body and the status, as the
+  rule says, and prints both headers.
+- **Long answers.** The model stopped by itself after about 50 to 150 tokens, so
+  there was no control for the caller who leaves, and nothing to cut off for the
+  whole answer. The long request now has a JSON schema of 300 required fields.
