@@ -732,8 +732,9 @@ seconds.
 ```
 
 `up` is the result of the gateway's last `GET /models` on the backend, checked
-every 30 seconds. `held_elsewhere` is true when another program holds the lock
-file. The response contains no prompts and no other callers' key names.
+every 30 seconds. It is false if the backend sends nothing for 5 seconds or its
+whole answer takes more than 10. `held_elsewhere` is true when another program
+holds the lock file. The response contains no prompts and no other callers' key names.
 
 ### `GET /health`
 
