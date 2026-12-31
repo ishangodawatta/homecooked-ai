@@ -192,6 +192,8 @@ async def test_mistyped_backend_harms_no_other(tmp_path, url, secret, kind):
             assert len(errors) == 3
             for line in errors:
                 assert re.search(rf" type={kind} .*at=homecooked_ai/app\.py:\d+", line), line
+        else:
+            assert not errors
 
 
 async def test_backend_cookies_are_not_kept(tmp_path):
