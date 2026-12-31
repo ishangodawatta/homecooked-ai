@@ -71,6 +71,7 @@ class Settings:
     backend_url: str = "http://127.0.0.1:11434/v1"
     backend_api_key: str = ""
     backend_timeout: int = 900
+    max_run: int = 1800
     max_concurrency: int = 1
     max_queue: int = 32
     max_wait: int = 300
@@ -89,16 +90,20 @@ class Settings:
     def __post_init__(self) -> None:
         if self.max_held_mb < self.max_body_mb:
             raise ValueError("MAX_HELD_MB must be at least MAX_BODY_MB")
+        if self.max_run < 1:
+            raise ValueError("MAX_RUN_SECONDS must be at least 1")
 
     @classmethod
     def from_env(cls) -> "Settings":
         max_body_mb = _int("MAX_BODY_MB", 20)
+        backend_timeout = _int("BACKEND_TIMEOUT_SECONDS", 900)
         return cls(
             host=_str("GATEWAY_HOST", "127.0.0.1"),
             port=_int("GATEWAY_PORT", 8642),
             backend_url=_str("BACKEND_URL", "http://127.0.0.1:11434/v1").rstrip("/"),
             backend_api_key=os.environ.get("BACKEND_API_KEY", ""),
-            backend_timeout=_int("BACKEND_TIMEOUT_SECONDS", 900),
+            backend_timeout=backend_timeout,
+            max_run=_int("MAX_RUN_SECONDS", max(1800, backend_timeout)),
             max_concurrency=_int("MAX_CONCURRENCY", 1),
             max_queue=_int("MAX_QUEUE", 32),
             max_wait=_int("MAX_WAIT_SECONDS", 300),

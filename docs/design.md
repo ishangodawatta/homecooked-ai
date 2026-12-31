@@ -83,7 +83,8 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
     (Cloudflare drops responses after 125 s; see docs/landscape.md).
 - Errors use the OpenAI error shape. 401 for a missing or bad key; 403 for a
   model the key may not use; 413 for too large a body; 429 for a per-key rate
-  limit; 503 with `Retry-After` when the queue is full or the wait limit passes.
+  limit; 503 with `Retry-After` when the queue is full or the wait limit passes;
+  504 when the backend is silent, or its call runs, for too long.
 
 ## Queue and lock
 
@@ -94,6 +95,9 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
   it does not limit how many run. It does not unload models or free GPU memory.
 - Streaming jobs hold their slot until the stream ends, or until the caller has
   taken nothing for 30 seconds while more is ready.
+- Every backend call, streamed, whole or a background job, has two limits: on
+  silence (`BACKEND_TIMEOUT_SECONDS`) and on the whole run (`MAX_RUN_SECONDS`), as
+  data that keeps coming would otherwise hold a slot without end.
 - Every answer, streamed or not, is written in pieces of at most 64 KiB, and each
   write may wait 30 seconds for the caller. After that the connection is dropped,
   so a stalled caller cannot keep a large answer in memory.
@@ -179,7 +183,7 @@ would open them to every key that allows all models. A path without a row gives
 - Before speech is added, decide what to do about players, and test it with a
   reader at playback speed. The 30-second limit on a write can cut off one that
   reads only as fast as it plays (a 64 kbit/s MP3 is 8 kB a second), or that
-  pauses for longer.
+  pauses for longer. `MAX_RUN_SECONDS` counts the time spent sending too.
 
 **Transcription**
 
