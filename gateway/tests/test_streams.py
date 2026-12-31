@@ -62,11 +62,15 @@ async def raw_call(h, address, path=CHAT, body=BODY, key=None):
         yield lambda n: loop.sock_recv(sock, n)
 
 
-async def test_caller_that_stops_reading_loses_its_slot(make, tmp_path, monkeypatch):
-    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.5)
+@pytest.mark.parametrize("write_seconds, max_run", [(0.5, 1800), (30, 1)])
+async def test_caller_that_stops_reading_loses_its_slot(
+        make, tmp_path, monkeypatch, write_seconds, max_run):
+    """At the limit on one write, or at that on the whole run if it comes first."""
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", write_seconds)
     lock = tmp_path / "gpu.lock"
     lock.touch()
     h = await make(lock_file=str(lock))
+    object.__setattr__(h.gw.settings, "max_run", max_run)  # the settings are frozen
     ended = asyncio.Event()
 
     async def more_than_fits(request: Request):

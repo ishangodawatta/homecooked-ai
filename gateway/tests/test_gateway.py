@@ -978,7 +978,24 @@ def test_held_limit_must_fit_one_body(monkeypatch):
         Settings.from_env()
 
 
-def test_new_install_can_raise_the_body_limit_alone(monkeypatch):
+def test_run_limit_setting(monkeypatch):
+    from homecooked_ai.settings import Settings
+    for name in ("MAX_RUN_SECONDS", "BACKEND_TIMEOUT_SECONDS"):
+        monkeypatch.delenv(name, raising=False)
+    assert Settings.from_env().max_run == 1800  # an .env from before the setting
+    monkeypatch.setenv("MAX_RUN_SECONDS", "")
+    assert Settings.from_env().max_run == 1800
+    # Whoever allowed a longer silence keeps it.
+    monkeypatch.setenv("BACKEND_TIMEOUT_SECONDS", "3600")
+    assert Settings.from_env().max_run == 3600
+    monkeypatch.setenv("MAX_RUN_SECONDS", "60")
+    assert Settings.from_env().max_run == 60
+    monkeypatch.setenv("MAX_RUN_SECONDS", "0")
+    with pytest.raises(ValueError, match="MAX_RUN_SECONDS"):
+        Settings.from_env()
+
+
+def test_new_install_can_raise_one_limit_alone(monkeypatch):
     """setup copies .env.example to .env, so a number there would be a setting."""
     from homecooked_ai.settings import Settings, load_env_file
     monkeypatch.setattr(os, "environ", os.environ.copy())
@@ -986,6 +1003,8 @@ def test_new_install_can_raise_the_body_limit_alone(monkeypatch):
     assert Settings.from_env().max_held_mb == 256
     os.environ["MAX_BODY_MB"] = "300"
     assert Settings.from_env().max_held_mb == 300
+    os.environ["BACKEND_TIMEOUT_SECONDS"] = "3600"
+    assert Settings.from_env().max_run == 3600
 
 
 class Trickler(Caller):

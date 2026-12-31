@@ -6,6 +6,7 @@ backend, and looks at everything the process writes.
 
 import asyncio
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -32,11 +33,13 @@ def chunk(data: bytes) -> bytes:
 
 
 class Backend:
-    """Answers each POST with the bytes in `answer`, then waits for the gateway to
-    hang up, unless `hangs_up`. GET lists the model m1."""
+    """Answers each POST with the bytes in `answer`, then those in `trickle`, one item
+    every `pause` seconds, then waits for the gateway to hang up, unless `hangs_up`.
+    GET lists the model m1."""
 
     def __init__(self):
         self.answer, self.hangs_up = b"", False
+        self.trickle, self.pause = (), 0.1
         self.heads: list[bytes] = []
         self.open = 0  # connections with an answer that the gateway has not closed
 
@@ -51,9 +54,14 @@ class Backend:
             else:
                 await reader.readexactly(int(re.search(rb"(?i)content-length: (\d+)", head)[1]))
                 self.open += 1
+                trickle = self.trickle
                 try:
                     writer.write(self.answer)
                     await writer.drain()
+                    for piece in trickle:
+                        await asyncio.sleep(self.pause)
+                        writer.write(piece)
+                        await writer.drain()
                     if not self.hangs_up:
                         await reader.read(1)
                 finally:
@@ -232,7 +240,7 @@ async def finished_job(gw: Served) -> dict:
     answer = await gw.call({"model": "m1"}, path="/v1/jobs")
     assert answer.startswith(b"HTTP/1.1 202")
     path = "/v1/jobs/" + json.loads(answer.partition(b"\r\n\r\n")[2])["id"]
-    for _ in range(100):
+    for _ in range(300):
         answer = await gw.call(path=path)
         assert answer.startswith(b"HTTP/1.1 200"), gw.out.read_text()
         job = json.loads(answer.partition(b"\r\n\r\n")[2])
@@ -284,6 +292,117 @@ async def test_job_ends_if_it_cannot_start(tmp_path):
         assert " at=homecooked_ai/scheduler.py:" in error
         lock.rmdir()
         assert (await finished_job(gw))["status"] == "succeeded"
+
+
+# --- Limits on one backend call -----------------------------------------------
+
+JSON_HEAD = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+# Answers that never end, though something always arrives: the start, and what is
+# then sent over and over.
+ENDLESS_HEAD = JSON_HEAD, b"X-Wait: 1\r\n"
+ENDLESS_BODY = (JSON_HEAD + b"Transfer-Encoding: chunked\r\n\r\n" + chunk(b'{"a": "' + ANSWER),
+                chunk(b" "))
+ENDLESS_STREAM = CHUNKED + b"\r\n" + chunk(FIRST), chunk(b": " + ANSWER + b"\n\n")
+
+
+def go_on(backend: Backend, endless) -> None:
+    backend.answer, backend.trickle = endless[0], itertools.repeat(endless[1])
+
+
+async def next_call_works(gw: Served, backend: Backend) -> None:
+    await gw.is_idle()
+    await until(lambda: backend.open == 0)  # the gateway has hung up
+    backend.answer, backend.trickle = whole(b"{}"), ()
+    assert (await gw.call({"model": "m1"})).startswith(b"HTTP/1.1 200")
+
+
+def is_504(answer: bytes) -> bool:
+    error = json.loads(answer.partition(b"\r\n\r\n")[2])["error"]
+    return (answer.startswith(b"HTTP/1.1 504")
+            and (error["type"], error["code"]) == ("server_error", "backend_timeout"))
+
+
+@pytest.mark.parametrize("stream, endless", [
+    (False, ENDLESS_BODY), (False, ENDLESS_HEAD), (True, ENDLESS_HEAD)],
+    ids=["whole answer", "whole answer's head", "stream's head"])
+async def test_call_that_goes_on_gets_504(tmp_path, stream, endless):
+    async with serve(tmp_path, MAX_RUN_SECONDS="1") as (gw, backend):
+        go_on(backend, endless)
+        assert is_504(await gw.call({"model": "m1", "stream": stream}))
+        await next_call_works(gw, backend)
+        first, _ = [line for line in gw.log().splitlines() if " request " in line]
+        assert f"status=504 stream={str(stream).lower()}" in first
+        assert " error " not in gw.log()
+
+
+async def test_stream_that_goes_on_is_cut_short(tmp_path):
+    async with serve(tmp_path, MAX_RUN_SECONDS="1") as (gw, backend):
+        go_on(backend, ENDLESS_STREAM)
+        answer = await gw.call({"model": "m1", "stream": True})
+        assert answer.startswith(b"HTTP/1.1 200") and FIRST in answer
+        assert not answer.endswith(END)  # it cannot pass for a whole one
+        await next_call_works(gw, backend)
+        first, _ = [line for line in gw.log().splitlines() if " request " in line]
+        assert "status=200 stream=true" in first
+        assert int(re.search(r"run_ms=(\d+)", first)[1]) >= 900
+        error, = [line for line in gw.log().splitlines() if " error " in line]
+        assert re.search(r" type=TimeoutError .*at=homecooked_ai/app\.py:\d+", error)
+
+
+async def test_job_that_goes_on_fails(tmp_path):
+    async with serve(tmp_path, MAX_RUN_SECONDS="1") as (gw, backend):
+        go_on(backend, ENDLESS_BODY)
+        job = await finished_job(gw)
+        assert job["status"] == "failed" and job["result"] is None
+        assert (job["error"]["code"], job["error"]["status"]) == ("backend_timeout", 504)
+        await next_call_works(gw, backend)
+        assert sum(" job " in line for line in gw.log().splitlines()) == 1
+        assert " error " not in gw.log()
+
+
+async def test_time_in_the_queue_is_not_run_time(tmp_path):
+    async with serve(tmp_path, MAX_RUN_SECONDS="2") as (gw, backend):
+        go_on(backend, ENDLESS_BODY)
+        first = asyncio.create_task(gw.call({"model": "m1"}))
+        await until(lambda: backend.open == 1)
+        # Waits 2 s, then runs for 1 s.
+        backend.answer, backend.trickle = b"", [b""] * 9 + [whole(b"{}")]
+        second = await gw.call({"model": "m1"})
+        assert is_504(await first)
+        assert second.startswith(b"HTTP/1.1 200") and second.endswith(b"{}")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_long_answer_without_a_long_silence_is_whole(tmp_path, stream):
+    """It takes longer than the limit on silence, and no total is set."""
+    async with serve(tmp_path, BACKEND_TIMEOUT_SECONDS="2") as (gw, backend):
+        head = CHUNKED if stream else JSON_HEAD + b"Transfer-Encoding: chunked\r\n"
+        backend.answer, backend.pause = head + b"\r\n", 0.5
+        backend.trickle = [chunk(b"%d" % n) for n in range(5)] + [END]
+        answer = await gw.call({"model": "m1", "stream": stream})
+        assert answer.startswith(b"HTTP/1.1 200")
+        if stream:
+            assert answer.endswith(chunk(b"4") + END)
+        else:
+            assert answer.endswith(b"\r\n\r\n01234")
+        await gw.is_idle()
+        assert " error " not in gw.log()
+
+
+async def test_silent_backend_is_given_up(tmp_path):
+    async with serve(tmp_path, BACKEND_TIMEOUT_SECONDS="1") as (gw, backend):
+        for stream in (False, True):
+            assert is_504(await gw.call({"model": "m1", "stream": stream}))
+        backend.answer = ENDLESS_BODY[0]
+        assert is_504(await gw.call({"model": "m1"}))
+        assert (await finished_job(gw))["error"]["code"] == "backend_timeout"
+        assert " error " not in gw.log()
+        backend.answer = ENDLESS_STREAM[0]
+        answer = await gw.call({"model": "m1", "stream": True})
+        assert FIRST in answer and not answer.endswith(END)
+        await next_call_works(gw, backend)
+        error, = [line for line in gw.log().splitlines() if " error " in line]
+        assert " type=httpx.ReadTimeout " in error
 
 
 def test_nothing_else_writes_exception_text():
