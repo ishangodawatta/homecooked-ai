@@ -576,9 +576,6 @@ class RelayResponse(StreamingResponse):
         try:
             async with asyncio.timeout_at(self.end):
                 await super().__call__(scope, receive, send)
-        except Exception as e:
-            let_go(e)
-            raise
         finally:
             await self.cleanup()
 
