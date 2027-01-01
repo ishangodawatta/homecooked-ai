@@ -350,7 +350,8 @@ class Gateway:
 
     def log_request(self, rid: str, p: Prepared | None, key: Key | None, status: int,
                     wait: float | None, ran: float | None, bytes_out: int,
-                    tokens: Counts = (None, None), path: str = "") -> None:
+                    tokens: Counts = (None, None), path: str = "",
+                    cut: str | None = None) -> None:
         tokens_in, tokens_out = tokens
         if not path and p:
             path = f"/v1/{p.endpoint.path}"
@@ -363,7 +364,8 @@ class Gateway:
             queue_ms=int(wait * 1000) if wait is not None else None,
             run_ms=int(ran * 1000) if ran is not None else None,
             bytes_in=p.bytes_in if p else None, bytes_out=bytes_out,
-            tokens_in=tokens_in, tokens_out=tokens_out)
+            tokens_in=tokens_in, tokens_out=tokens_out,
+            **({"cut": cut} if cut else {}))  # JSON lines would show a null
 
     # --- Health poll ---------------------------------------------------------
 
@@ -445,6 +447,15 @@ class CallerStalled(Exception):
     pass
 
 
+def cut_by(exc: BaseException) -> str:
+    """Who ended an answer that this exception cut short, for the log."""
+    if isinstance(exc, asyncio.CancelledError):
+        return "shutdown"
+    if isinstance(exc, (TimeoutError, httpx2.TimeoutException)):
+        return "limit"
+    return "backend" if isinstance(exc, httpx2.HTTPError) else "gateway"
+
+
 class TimedWrites:
     """ASGI middleware that drops a caller who takes nothing for WRITE_SECONDS.
 
@@ -453,7 +464,8 @@ class TimedWrites:
     backend does not count against the caller.
 
     When the answer has ended, however it did, `request.state.when_sent` is called,
-    if set, with how much of the body the caller's connection took.
+    if set, with how much of the body the caller's connection took and, as `cut`, who
+    ended the answer if its end was not written: a word listed in the README.
     """
 
     def __init__(self, app: ASGIApp):
@@ -462,10 +474,11 @@ class TimedWrites:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        sent = 0
+        sent, whole = 0, False
+        cut = "caller"  # also if the app just returns: Starlette does if the caller leaves
 
         async def write(message: Message) -> None:
-            nonlocal sent
+            nonlocal sent, whole
             try:
                 async with asyncio.timeout(WRITE_SECONDS):
                     await send(message)
@@ -481,6 +494,8 @@ class TimedWrites:
             # The web server takes writes for a lost connection too, and drops them.
             if scope.get("state", {}).get("connected", lambda: True)():
                 sent += len(message.get("body", b""))
+                whole = (message["type"] == "http.response.body"
+                         and not message.get("more_body", False))
 
         async def timed_send(message: Message) -> None:
             body = message.get("body", b"")
@@ -497,9 +512,14 @@ class TimedWrites:
             await self.app(scope, receive, timed_send)
         except CallerStalled:
             await asyncio.sleep(0)  # let the server see that the connection is gone
+        except BaseException as e:
+            cut = cut_by(e)
+            raise
         finally:
-            if when_sent := scope.get("state", {}).get("when_sent"):
-                when_sent(sent)
+            # Taken out, as it holds the request body, and the web server keeps the
+            # state while the connection idles.
+            if when_sent := scope.get("state", {}).pop("when_sent", None):
+                when_sent(sent, cut=None if whole else cut)
 
 
 class RelayResponse(StreamingResponse):
@@ -607,7 +627,8 @@ def build_app(gw: Gateway, poll: bool = True,
                 ran = time.monotonic() - started
                 await gw.finish(p, ran)
                 usage.end_line()
-                gw.log_request(rid, p, key, upstream.status_code, wait, ran, sent, usage.counts)
+                request.state.when_sent = lambda _, cut: gw.log_request(
+                    rid, p, key, upstream.status_code, wait, ran, sent, usage.counts, cut=cut)
 
         return RelayResponse(relay(), cleanup, p.end, status_code=upstream.status_code,
                              media_type=content_type(upstream, "text/event-stream"),

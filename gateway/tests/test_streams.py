@@ -59,13 +59,14 @@ async def raw_call(h, address, path=CHAT, body=BODY, key=None):
             sock, f"{method} {path} HTTP/1.1\r\nHost: gw\r\n"
                   f"Authorization: Bearer {key or h.key('raw')}\r\n"
                   f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        del body  # for tests that measure memory
         assert await loop.sock_recv(sock, 12) == b"HTTP/1.1 200"
         yield lambda n: loop.sock_recv(sock, n)
 
 
-@pytest.mark.parametrize("write_seconds, max_run", [(0.5, 1800), (30, 1)])
+@pytest.mark.parametrize("write_seconds, max_run, cut", [(0.5, 1800, "caller"), (30, 1, "limit")])
 async def test_caller_that_stops_reading_loses_its_slot(
-        make, tmp_path, monkeypatch, write_seconds, max_run):
+        make, tmp_path, monkeypatch, write_seconds, max_run, cut):
     """At the limit on one write, or at that on the whole run if it comes first."""
     monkeypatch.setattr(gateway_app, "WRITE_SECONDS", write_seconds)
     lock = tmp_path / "gpu.lock"
@@ -101,13 +102,16 @@ async def test_caller_that_stops_reading_loses_its_slot(
         assert tail != END
     line, = h.log_lines
     assert "status=200" in line and "stream=true" in line and "SECRET" not in line
+    assert line.endswith(f" cut={cut}")
 
 
-async def whole_answer_line(h, status=200) -> int:
-    """Wait for the one line of a whole answer that has ended. Gives its bytes_out."""
+async def answer_line(h, status=200, stream=False, cut="") -> int:
+    """Wait for the one line of an answer that has ended, cut short by `cut` if that
+    is given. Gives its bytes_out."""
     await until(lambda: h.log_lines)
     line, = h.log_lines
-    assert f"status={status} stream=false" in line
+    assert f"status={status} stream={str(stream).lower()}" in line and "SECRET" not in line
+    assert line.endswith(f" cut={cut}") if cut else " cut=" not in line
     return int(re.search(r" bytes_out=(\d+)", line)[1])
 
 
@@ -145,7 +149,7 @@ async def test_caller_that_stops_reading_does_not_keep_a_whole_answer(h, monkeyp
                 assert got < size
                 if not job:  # collecting a job is not logged
                     head = 1000  # more than the headers, which `got` includes
-                    assert got - head < await whole_answer_line(h) < size
+                    assert got - head < await answer_line(h, cut="caller") < size
         finally:
             tracemalloc.stop()
 
@@ -163,18 +167,95 @@ async def test_caller_that_leaves_during_a_whole_answer(h):
             assert connections
             assert h.gw.scheduler.slots["backend"].running == 0  # nor does it wait for this
         await until(lambda: not connections, timeout=5)
-        assert 0 < await whole_answer_line(h) < size
+        assert 0 < await answer_line(h, cut="caller") < size
 
 
-async def test_whole_answer_that_is_cancelled(h):
+async def test_caller_that_leaves_before_the_last_event(h):
+    """It has read all that was sent, and only the end is missing."""
+    start = b"data: SECRET-OUTPUT\n\n"
+
+    async def unfinished(request: Request):
+        async def body():
+            yield start
+            await asyncio.sleep(15)  # cancelled when the gateway hangs up
+            yield b"data: [DONE]\n\n"
+        return StreamingResponse(body(), media_type="text/event-stream")
+
+    async with gateway(h, unfinished) as (address, _):
+        async with raw_call(h, address) as read:
+            got = b""
+            while start not in got:
+                assert (piece := await read(65536))
+                got += piece
+            assert not h.log_lines
+        assert await answer_line(h, stream=True, cut="caller") == len(start)
+
+
+class StallsAtTheEnd(Caller):
+    """Takes the whole body, but not the end of the answer."""
+
+    taken = 0
+
+    async def _send(self, message: dict) -> None:
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            await asyncio.Event().wait()
+        await super()._send(message)
+        self.taken += len(message.get("body", b""))
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_answer_that_lost_only_its_end_is_marked(h, monkeypatch, stream):
+    """Its bytes_out is the full size, so nothing else in the line can tell."""
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.1)
+    # The fake backend echoes `pad`, so a whole answer is sent in several pieces.
+    body = {**BODY, "stream": stream, "pad": "SECRET" * 20_000}
+    caller = StallsAtTheEnd(h, CHAT, h.key(), body)
+    await asyncio.wait_for(caller.task, 5)
+    assert caller.status == 200
+    assert await answer_line(h, stream=stream, cut="caller") == caller.taken > 0
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_answer_that_is_cancelled(h, stream):
     """As when the gateway's event loop is stopped."""
-    caller = Caller(h, CHAT, h.key(), WHOLE, stall="http.response.body")
+    caller = Caller(h, CHAT, h.key(), {**BODY, "stream": stream}, stall="http.response.body")
     await until(lambda: caller.status == 200)
-    assert h.gw.scheduler.slots["backend"].running == 0
+    assert h.gw.scheduler.slots["backend"].running == stream  # only a stream keeps its slot
     caller.task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await caller.task
-    assert await whole_answer_line(h) == 0
+    assert h.gw.scheduler.slots["backend"].running == 0
+    sent = await answer_line(h, stream=stream, cut="shutdown")
+    assert stream or sent == 0
+
+
+async def test_stream_that_the_gateway_fails_to_pass_on(h, monkeypatch):
+    def fail(*_):
+        raise RuntimeError("SECRET-OUTPUT")
+
+    monkeypatch.setattr(gateway_app.StreamUsage, "feed", fail)
+    caller = Caller(h, CHAT, h.key(), BODY)
+    with pytest.raises(RuntimeError):
+        await caller.task
+    await answer_line(h, stream=True, cut="gateway")
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("stream", [True, False])
+async def test_complete_answer_has_no_marker(h, stream, fmt):
+    h.gw.log.fmt = fmt
+
+    async def fixed(request: Request):
+        return Response(b"SECRET-OUTPUT" * 10_000)
+
+    async with gateway(h, fixed) as (address, _), httpx2.AsyncClient() as caller:
+        r = await caller.post(address + CHAT, json={**BODY, "stream": stream},
+                              headers=h.auth(h.key()))
+        assert len(r.content) == 130_000
+        await until(lambda: h.log_lines)
+    line, = h.log_lines
+    assert "130000" in line and "SECRET" not in line
+    assert " cut=" not in line and '"cut"' not in line
 
 
 async def test_whole_answers_arrive_unchanged(h):
@@ -194,8 +275,40 @@ async def test_whole_answers_arrive_unchanged(h):
             assert r.headers["content-length"] == str(size)
             assert "transfer-encoding" not in r.headers
             assert len(connections) == 1
-            assert await whole_answer_line(h, 400) == size
+            assert await answer_line(h, 400) == size
             h.log_lines.clear()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_idle_connection_does_not_keep_the_request_body(h, stream):
+    """uvicorn keeps the last request's state until the next one or for 5 seconds."""
+    size, key = 8 * 1024 * 1024, h.key()
+    body = {**BODY, "stream": stream, "pad": "x" * size}
+    end = END if stream else b"{}"
+
+    async def short(request: Request):
+        async for _ in request.stream():  # and keep none of it
+            pass
+        if stream:
+            return StreamingResponse(iter([b"data: [DONE]\n\n"]))
+        return Response(end)
+
+    async with gateway(h, short) as (address, connections):
+        tracemalloc.start()  # `body` is there already, so it does not count
+        try:
+            async with raw_call(h, address, body=body, key=key) as read:
+                answer = b""
+                while not answer.endswith(end):
+                    assert (piece := await read(65536))
+                    answer += piece
+                await answer_line(h, stream=stream)
+                gc.collect()
+                held, most = tracemalloc.get_traced_memory()
+                assert connections  # still open, so this is the case meant
+                assert h.gw.memory.held == 0
+                assert most > size and held < size / 4
+        finally:
+            tracemalloc.stop()
 
 
 async def test_large_job_result_arrives_unchanged(h):

@@ -170,7 +170,7 @@ async def test_broken_stream_leaves_no_content_in_the_log(tmp_path, fault):
         await until(lambda: backend.open == 0)
         lines = gw.log().splitlines()
         request, = [line for line in lines if " request " in line]
-        assert "status=200 stream=true" in request
+        assert "status=200 stream=true" in request and request.endswith(" cut=backend")
         error, = [line for line in lines if " error " in line]
         assert re.search(r"type=httpx2\S*\.\w+Error\b.* at=homecooked_ai/app\.py:\d+", error)
 
@@ -250,6 +250,7 @@ async def test_shutdown_waits_for_a_whole_answer_to_be_read(tmp_path):
         writer.close()
         line, = [line for line in gw.log().splitlines() if " request " in line]
         assert "status=200 stream=false" in line and f" bytes_out={len(body)}" in line
+        assert " cut=" not in line
 
 
 DEEP = 100_000  # levels, far more than Python reads
@@ -356,7 +357,7 @@ async def test_call_that_goes_on_gets_504(tmp_path, stream, endless):
         assert is_504(await gw.call({"model": "m1", "stream": stream}))
         await next_call_works(gw, backend)
         first, _ = [line for line in gw.log().splitlines() if " request " in line]
-        assert f"status=504 stream={str(stream).lower()}" in first
+        assert f"status=504 stream={str(stream).lower()}" in first and " cut=" not in first
         assert " error " not in gw.log()
 
 
@@ -368,7 +369,7 @@ async def test_stream_that_goes_on_is_cut_short(tmp_path):
         assert not answer.endswith(END)  # it cannot pass for a whole one
         await next_call_works(gw, backend)
         first, _ = [line for line in gw.log().splitlines() if " request " in line]
-        assert "status=200 stream=true" in first
+        assert "status=200 stream=true" in first and first.endswith(" cut=limit")
         assert int(re.search(r"run_ms=(\d+)", first)[1]) >= 900
         error, = [line for line in gw.log().splitlines() if " error " in line]
         assert re.search(r" type=TimeoutError .*at=homecooked_ai/app\.py:\d+", error)
@@ -428,6 +429,8 @@ async def test_silent_backend_is_given_up(tmp_path):
         await next_call_works(gw, backend)
         error, = [line for line in gw.log().splitlines() if " error " in line]
         assert " type=httpx2.ReadTimeout " in error
+        cut, = [line for line in gw.log().splitlines() if " cut=" in line]
+        assert "status=200 stream=true" in cut and cut.endswith(" cut=limit")
 
 
 @pytest.mark.parametrize("endless", [ENDLESS_HEAD, ENDLESS_BODY], ids=["head", "body"])
