@@ -49,6 +49,8 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
+# Most of a request sent to a backend at once; see Prepared.content().
+SEND_BYTES = 64 * 1024
 # Longest the health check of one backend may take in all. The others wait for it.
 CHECK_SECONDS = 10
 # What sending to a backend raises if it cannot be reached. All but the first are for
@@ -125,9 +127,10 @@ class Prepared:
     end: float = math.inf  # by the event loop's clock, when its run must end; see admit()
 
     async def content(self) -> AsyncIterator[bytes]:
-        """The body, for the HTTP client, which so holds only this object and not the
-        bytes: finish() can then free them, whatever still holds the client's request."""
-        yield self.body
+        """The body, for the HTTP client, which so holds only this object and the piece
+        it is sending: finish() can then free the rest, whatever a failed call leaves."""
+        for start in range(0, len(self.body), SEND_BYTES):
+            yield self.body[start:start + SEND_BYTES]
 
 
 @dataclass
