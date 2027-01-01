@@ -44,6 +44,7 @@ class Backend:
         self.answer, self.hangs_up = b"", False
         self.trickle, self.pause = (), 0.1
         self.heads: list[bytes] = []
+        self.bodies: list[bytes] = []  # of the POSTs
         self.open = 0  # connections with an answer that the gateway has not closed
 
     async def serve(self, reader, writer):
@@ -55,7 +56,8 @@ class Backend:
                 writer.write(b"HTTP/1.1 200 OK\r\nSet-Cookie: who=poll\r\nConnection: close\r\n"
                              b"Content-Length: %d\r\n\r\n%s" % (len(body), body))
             else:
-                await reader.readexactly(int(re.search(rb"(?i)content-length: (\d+)", head)[1]))
+                size = int(re.search(rb"(?i)content-length: (\d+)", head)[1])
+                self.bodies.append(await reader.readexactly(size))
                 self.open += 1
                 trickle = self.trickle
                 try:
@@ -216,6 +218,23 @@ async def test_backend_cookies_are_not_kept(tmp_path):
             assert b" 200 " in await gw.call({"model": "m1"}, key=key)
         posts = [head.lower() for head in backend.heads if head.startswith(b"POST")]
         assert len(posts) == 2 and not any(b"\r\ncookie:" in head for head in posts)
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("letters", [0, 300_000])
+async def test_backend_is_told_the_length_of_the_body(tmp_path, stream, letters):
+    """Not sent in chunks, which some backends do not read."""
+    call = {"model": "m1", "stream": stream, "pad": "\u00e9" * letters}
+    async with serve(tmp_path) as (gw, backend):
+        backend.answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        assert (await gw.call(call)).startswith(b"HTTP/1.1 200")
+        await gw.is_idle()
+        head, = [head.lower() for head in backend.heads if head.startswith(b"POST")]
+        body, = backend.bodies
+        assert re.findall(rb"\r\ncontent-length: *(\d+)", head) == [b"%d" % len(body)]
+        assert b"\r\ntransfer-encoding:" not in head
+        # All of it: a length too small would leave the end of the JSON out.
+        assert json.loads(body) == {"messages": [{"role": "user", "content": PROMPT}], **call}
 
 
 @pytest.mark.parametrize("stream", [True, False])

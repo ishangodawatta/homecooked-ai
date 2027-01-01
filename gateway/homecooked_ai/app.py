@@ -9,6 +9,7 @@ import logging
 import math
 import secrets
 import time
+import traceback
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
@@ -48,6 +49,8 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
+# Most of a request sent to a backend at once; see Prepared.content().
+SEND_BYTES = 64 * 1024
 # Longest the health check of one backend may take in all. The others wait for it.
 CHECK_SECONDS = 10
 # What sending to a backend raises if it cannot be reached. All but the first are for
@@ -71,6 +74,23 @@ BACKEND_ERROR = {"message": "The backend returned an error.", "type": "server_er
 def report(exc: Exception) -> None:
     """Log an exception that is dealt with. `capture` keeps its text out of the log."""
     logging.getLogger("homecooked_ai").error("", exc_info=exc)
+
+
+def let_go(exc: BaseException | None) -> None:
+    """Break the cycles that an exception, and those that led to it, are part of. It
+    still says where it was raised.
+
+    An exception holds the calls it went through, with all their variables, and asyncio,
+    contextlib and Starlette keep it in some of those. Until Python's garbage collector
+    ran, which takes no account of size, that would hold the request body, though
+    BodyMemory no longer counts it.
+    """
+    while exc:
+        traceback.clear_frames(exc.__traceback__)  # passes over calls still running
+        behind = exc.__cause__ or exc.__context__
+        if exc.__suppress_context__:  # never shown; Starlette's is a group with exc in it
+            exc.__context__ = None
+        exc = behind
 
 
 @dataclass
@@ -105,6 +125,12 @@ class Prepared:
     endpoint: Endpoint
     content_type: str  # of `body`
     end: float = math.inf  # by the event loop's clock, when its run must end; see admit()
+
+    async def content(self) -> AsyncIterator[bytes]:
+        """The body, for the HTTP client, which so holds only this object and the piece
+        it is sending: finish() can then free the rest, whatever a failed call leaves."""
+        for start in range(0, len(self.body), SEND_BYTES):
+            yield self.body[start:start + SEND_BYTES]
 
 
 @dataclass
@@ -304,17 +330,19 @@ class Gateway:
         await self.lock.release()
         self.scheduler.release(p.resolved.backend.name, ran)
         p.share.release()
+        p.body = b""  # no longer counted, so not to be kept
 
     def backend_request(self, p: Prepared) -> httpx2.Request:
         backend = p.resolved.backend
         # httpx2 would ask for compressed answers. A caller is not told of any
         # compression, so it could not read them.
-        headers = {"content-type": p.content_type, "accept-encoding": "identity"}
+        headers = {"content-type": p.content_type, "accept-encoding": "identity",
+                   "content-length": str(len(p.body))}  # or it would be sent in chunks
         if backend.api_key:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
             "POST", f"{backend.url}/{p.endpoint.path}", headers=headers,
-            content=p.body,
+            content=p.content(),
             timeout=httpx2.Timeout(self.settings.backend_timeout, connect=10))
 
     async def send(self, p: Prepared) -> httpx2.Response:
@@ -383,6 +411,7 @@ class Gateway:
             except TimeoutError:  # the backend is slow, which is no fault to report
                 backend.up, backend.fault = False, None
             except Exception as e:  # whatever it is, the other backends need their turn
+                let_go(e)  # a call for an unknown model waits for this, with its body
                 backend.up = False
                 fault = type(e) if is_fault(e) else None
                 if fault and fault != backend.fault:  # once, not at every check
@@ -434,13 +463,19 @@ async def while_connected(request: Request, work: Coroutine[None, None, T],
             await asyncio.wait({task}, timeout=1)
         except asyncio.CancelledError as e:  # do not leave the work running
             cancelled = e
-    if cancelled:
-        if undo and not task.cancelled() and task.exception() is None:
-            await undo(task.result())
-        raise cancelled
-    if task.cancelled():
-        raise ClientDisconnect
-    return task.result()
+    try:
+        if cancelled:
+            if undo and not task.cancelled() and task.exception() is None:
+                await undo(task.result())
+            raise cancelled
+        if task.cancelled():
+            raise ClientDisconnect
+        return task.result()
+    except Exception as e:
+        let_go(e)
+        raise
+    finally:
+        del task, cancelled  # both hold an exception that holds this call; see let_go()
 
 
 class CallerStalled(Exception):
@@ -588,7 +623,6 @@ def build_app(gw: Gateway, poll: bool = True,
                 raise
             ran = time.monotonic() - started
             await gw.finish(p, ran)
-            p.body = b""  # not to be kept until the caller has read the answer
             request.state.when_sent = partial(gw.log_request, rid, p, key, status, wait, ran,
                                               tokens=token_counts(content))
             return Response(content, status_code=status, media_type=ctype, headers=headers)
@@ -681,6 +715,7 @@ def build_app(gw: Gateway, poll: bool = True,
         try:
             await attempt_job(job, p)
         except Exception as e:
+            let_go(e)
             if not isinstance(e, ApiError):
                 report(e)
                 e = ApiError(500, "server_error", "internal_error",
