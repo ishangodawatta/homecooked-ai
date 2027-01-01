@@ -9,6 +9,7 @@ import logging
 import math
 import secrets
 import time
+import traceback
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
@@ -71,6 +72,19 @@ BACKEND_ERROR = {"message": "The backend returned an error.", "type": "server_er
 def report(exc: Exception) -> None:
     """Log an exception that is dealt with. `capture` keeps its text out of the log."""
     logging.getLogger("homecooked_ai").error("", exc_info=exc)
+
+
+def let_go(exc: BaseException | None) -> None:
+    """Empty the finished calls that an exception, and those that led to it, went
+    through. It still says where it was raised.
+
+    An exception holds the frames of those calls, and asyncio, contextlib and Starlette
+    keep it in some of them: a cycle. Until Python's garbage collector ran, which takes
+    no account of size, that would hold the request body, uncounted by BodyMemory.
+    """
+    while exc:
+        traceback.clear_frames(exc.__traceback__)  # passes over calls still running
+        exc = exc.__cause__ or exc.__context__
 
 
 @dataclass
@@ -434,13 +448,19 @@ async def while_connected(request: Request, work: Coroutine[None, None, T],
             await asyncio.wait({task}, timeout=1)
         except asyncio.CancelledError as e:  # do not leave the work running
             cancelled = e
-    if cancelled:
-        if undo and not task.cancelled() and task.exception() is None:
-            await undo(task.result())
-        raise cancelled
-    if task.cancelled():
-        raise ClientDisconnect
-    return task.result()
+    try:
+        if cancelled:
+            if undo and not task.cancelled() and task.exception() is None:
+                await undo(task.result())
+            raise cancelled
+        if task.cancelled():
+            raise ClientDisconnect
+        return task.result()
+    except Exception as e:
+        let_go(e)
+        raise
+    finally:
+        del task, cancelled  # both hold an exception that holds this call; see let_go()
 
 
 class CallerStalled(Exception):
@@ -541,6 +561,9 @@ class RelayResponse(StreamingResponse):
         try:
             async with asyncio.timeout_at(self.end):
                 await super().__call__(scope, receive, send)
+        except Exception as e:
+            let_go(e)
+            raise
         finally:
             await self.cleanup()
 
@@ -681,6 +704,7 @@ def build_app(gw: Gateway, poll: bool = True,
         try:
             await attempt_job(job, p)
         except Exception as e:
+            let_go(e)
             if not isinstance(e, ApiError):
                 report(e)
                 e = ApiError(500, "server_error", "internal_error",

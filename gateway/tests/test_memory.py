@@ -65,6 +65,7 @@ async def raw_backend(h, answer):
     ("backend down", 502, None, {}),
     ("run limit", 504, b"", {"max_run": 0.2}),
     ("silent backend", 504, b"", {"backend_timeout": 0.2}),
+    ("unknown model", 404, None, {}),
     ("queue full", 503, None, {}),
     ("queue timeout", 503, None, {"max_wait": 0.05}),
     ("caller leaves", 499, b"", {}),
@@ -76,7 +77,8 @@ async def test_failed_calls_do_not_keep_their_bodies(h, capsys, case, status, an
     for name, seconds in limits.items():
         object.__setattr__(h.gw.settings, name, seconds)  # the settings are frozen
     slot, key = h.gw.scheduler.slots["backend"], h.key()
-    body = {"model": "m1", "messages": [], "stream": case == "broken stream", "pad": "x" * SIZE}
+    body = {"model": "other" if case == "unknown model" else "m1", "messages": [],
+            "stream": case == "broken stream", "pad": "x" * SIZE}
     refused = case.startswith("queue")
     if refused:
         await h.gw.scheduler.acquire("backend", 0, 1)
