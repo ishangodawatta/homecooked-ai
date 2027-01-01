@@ -15,7 +15,7 @@ import subprocess
 import sys
 import zlib
 
-import httpx
+import httpx2
 import pytest
 
 from conftest import until
@@ -432,7 +432,7 @@ async def test_health_check_that_goes_on_is_given_up(make, monkeypatch, caplog, 
     slow, good = h.gw.config.backends.values()
     slow.up, good.up = True, False
     try:
-        async with httpx.AsyncClient() as h.gw.client:
+        async with httpx2.AsyncClient() as h.gw.client:
             async with asyncio.timeout(10):
                 await h.gw.poll_backends()
             assert (slow.up, good.up) == (False, True)

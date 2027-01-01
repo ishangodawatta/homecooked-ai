@@ -929,7 +929,7 @@ fails for no documented reason, when the backend breaks off a streamed answer, o
 the request keeps its own line, with the status already sent:
 
 ```text
-2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:530
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:585
 ```
 
 `source` is the part that reported it, `type` the kind of exception (with its
