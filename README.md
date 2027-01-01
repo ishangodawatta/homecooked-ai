@@ -922,6 +922,16 @@ event over 1 MiB is relayed but not searched for counts.
 `status=499` means that the caller disconnected before the gateway answered; no
 caller receives it.
 
+The line of an answer, streamed or whole, is written when the answer ends, also if
+it is cut short because the caller leaves or stops reading. It then has the status
+already sent, and `bytes_out` is usually smaller than the whole answer. It can
+still be the full size if only the end was lost, so the line alone does not prove
+that the caller got a complete answer. For a whole answer, `bytes_out` is what the
+gateway handed to the caller's connection, of which the caller may not have read
+the last few hundred kilobytes, and `run_ms` does not include the sending. When
+asked to stop, the gateway first finishes the answers it is sending. If it is
+killed before that, as Docker does after 10 seconds, those answers get no line.
+
 An unexpected failure gets an `error` line, for example when a background job
 fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
 (`type=TimeoutError` for `MAX_RUN_SECONDS`, `type=httpx2.ReadTimeout` for
@@ -929,7 +939,7 @@ fails for no documented reason, when the backend breaks off a streamed answer, o
 the request keeps its own line, with the status already sent:
 
 ```text
-2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:585
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:598
 ```
 
 `source` is the part that reported it, `type` the kind of exception (with its

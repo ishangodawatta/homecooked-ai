@@ -10,6 +10,7 @@ import contextlib
 import gc
 import gzip
 import json
+import re
 import socket
 import tracemalloc
 from urllib.parse import urlsplit
@@ -21,7 +22,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from conftest import serving, until
+from conftest import Caller, serving, until
 from homecooked_ai import app as gateway_app
 from homecooked_ai.server import Connection
 
@@ -102,6 +103,14 @@ async def test_caller_that_stops_reading_loses_its_slot(
     assert "status=200" in line and "stream=true" in line and "SECRET" not in line
 
 
+async def whole_answer_line(h, status=200) -> int:
+    """Wait for the one line of a whole answer that has ended. Gives its bytes_out."""
+    await until(lambda: h.log_lines)
+    line, = h.log_lines
+    assert f"status={status} stream=false" in line
+    return int(re.search(r" bytes_out=(\d+)", line)[1])
+
+
 async def finished_job(h, key) -> str:
     """Run a job to its end and give the path to collect it from."""
     r = await h.client.post("/v1/jobs", json=WHOLE, headers=h.auth(key))
@@ -134,22 +143,38 @@ async def test_caller_that_stops_reading_does_not_keep_a_whole_answer(h, monkeyp
                     while chunk := await read(65536):
                         got += len(chunk)
                 assert got < size
+                if not job:  # collecting a job is not logged
+                    head = 1000  # more than the headers, which `got` includes
+                    assert got - head < await whole_answer_line(h) < size
         finally:
             tracemalloc.stop()
 
 
 async def test_caller_that_leaves_during_a_whole_answer(h):
     """It is noticed at once, not after WRITE_SECONDS."""
+    size = 16 * 1024 * 1024
+
     async def large(request: Request):
-        return Response(b"x" * 16 * 1024 * 1024)
+        return Response(b"x" * size)
 
     async with gateway(h, large) as (address, connections):
         async with raw_call(h, address, body=WHOLE) as read:
             await read(65536)
             assert connections
+            assert h.gw.scheduler.slots["backend"].running == 0  # nor does it wait for this
         await until(lambda: not connections, timeout=5)
-    line, = h.log_lines
-    assert "status=200" in line and "stream=false" in line
+        assert 0 < await whole_answer_line(h) < size
+
+
+async def test_whole_answer_that_is_cancelled(h):
+    """As when the gateway's event loop is stopped."""
+    caller = Caller(h, CHAT, h.key(), WHOLE, stall="http.response.body")
+    await until(lambda: caller.status == 200)
+    assert h.gw.scheduler.slots["backend"].running == 0
+    caller.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller.task
+    assert await whole_answer_line(h) == 0
 
 
 async def test_whole_answers_arrive_unchanged(h):
@@ -169,6 +194,8 @@ async def test_whole_answers_arrive_unchanged(h):
             assert r.headers["content-length"] == str(size)
             assert "transfer-encoding" not in r.headers
             assert len(connections) == 1
+            assert await whole_answer_line(h, 400) == size
+            h.log_lines.clear()
 
 
 async def test_large_job_result_arrives_unchanged(h):
