@@ -732,8 +732,9 @@ seconds.
 ```
 
 `up` is the result of the gateway's last `GET /models` on the backend, checked
-every 30 seconds. `held_elsewhere` is true when another program holds the lock
-file. The response contains no prompts and no other callers' key names.
+every 30 seconds. It is false if the backend sends nothing for 5 seconds or its
+whole answer takes more than 10. `held_elsewhere` is true when another program
+holds the lock file. The response contains no prompts and no other callers' key names.
 
 ### `GET /health`
 
@@ -866,6 +867,10 @@ the connection instead: the answer is cut short, without the end that marks a wh
 one. `BACKEND_TIMEOUT_SECONDS` cuts a stream short in the same way. For answers that
 need longer, raise `MAX_RUN_SECONDS`.
 
+If you set `BACKEND_TIMEOUT_SECONDS` above 1800 and leave `MAX_RUN_SECONDS` empty,
+the same figure is also the limit on the whole call. If answers may run for longer
+than that, set `MAX_RUN_SECONDS` higher.
+
 A streaming caller that stops reading but stays connected must not hold its slot
 and the lock for ever either. Once the buffers on the way are full and the caller
 takes nothing for 30 seconds, the gateway closes the connection and frees the
@@ -929,12 +934,12 @@ killed before that, as Docker does after 10 seconds, those answers get no line.
 
 An unexpected failure gets an `error` line, for example when a background job
 fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
-(`type=TimeoutError` for `MAX_RUN_SECONDS`, `type=httpx.ReadTimeout` for
+(`type=TimeoutError` for `MAX_RUN_SECONDS`, `type=httpx2.ReadTimeout` for
 `BACKEND_TIMEOUT_SECONDS`). The caller's stream then ends without its proper end, and
 the request keeps its own line, with the status already sent:
 
 ```text
-2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx.RemoteProtocolError raised=_transports/default.py:118 at=homecooked_ai/app.py:530
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:585
 ```
 
 `source` is the part that reported it, `type` the kind of exception (with its

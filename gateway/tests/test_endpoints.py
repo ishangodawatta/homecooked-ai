@@ -4,7 +4,7 @@ HTTP, that differ from chat as embeddings and audio would."""
 import asyncio
 import contextlib
 
-import httpx
+import httpx2
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -94,13 +94,13 @@ async def calling(h):
     """Gives the stub backend and a client of a gateway with the made-up rows."""
     stub = Backend()
     app = build_app(h.gw, poll=False, endpoints=(*ENDPOINTS, *ROWS))
-    h.client = httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://gw")
+    h.client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app), base_url="http://gw")
     backend = Starlette(routes=[Route("/{path:path}", stub.answer, methods=["POST"])])
     async with (asyncio.timeout(20), serving(backend) as (url, _),
-                httpx.AsyncClient() as h.gw.client):
+                httpx2.AsyncClient() as h.gw.client):
         h.gw.config.backends["b"].url = f"{url}/v1"
         async with (serving(app, http=Connection) as (address, _),
-                    httpx.AsyncClient(base_url=address) as client):
+                    httpx2.AsyncClient(base_url=address) as client):
             yield stub, client
 
 

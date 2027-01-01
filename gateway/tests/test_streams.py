@@ -15,7 +15,7 @@ import socket
 import tracemalloc
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 import pytest
 from starlette.applications import Starlette
 from starlette.requests import Request
@@ -38,7 +38,7 @@ async def gateway(h, answer):
     address and its open connections."""
     backend = Starlette(routes=[Route(CHAT, answer, methods=["POST"])])
     async with (asyncio.timeout(20), serving(backend) as (url, _),
-                httpx.AsyncClient() as h.gw.client):
+                httpx2.AsyncClient() as h.gw.client):
         h.gw.config.backends["backend"].url = f"{url}/v1"
         async with serving(h.app, http=Connection) as (address, server):
             yield address, server.server_state.connections
@@ -185,7 +185,7 @@ async def test_whole_answers_arrive_unchanged(h):
         return Response(answer, status_code=400, media_type="application/x-any")
 
     key = h.key()
-    async with gateway(h, fixed) as (address, connections), httpx.AsyncClient() as caller:
+    async with gateway(h, fixed) as (address, connections), httpx2.AsyncClient() as caller:
         for size in (0, 1, 65535, 65536, 65537, 131072, 1_000_001):
             answer = (bytes(range(256)) * (size // 256 + 1))[:size]
             r = await caller.post(address + CHAT, json=WHOLE, headers=h.auth(key))
@@ -204,7 +204,7 @@ async def test_large_job_result_arrives_unchanged(h):
     async def large(request: Request):
         return JSONResponse(result)
 
-    async with gateway(h, large) as (address, _), httpx.AsyncClient() as caller:
+    async with gateway(h, large) as (address, _), httpx2.AsyncClient() as caller:
         path = await finished_job(h, key)
         r = await caller.get(address + path, headers=h.auth(key))
     assert r.status_code == 200 and r.json()["result"] == result
@@ -250,7 +250,7 @@ async def test_slow_model_does_not_end_the_stream(h, monkeypatch):
                 yield word
         return StreamingResponse(body(), media_type="text/event-stream")
 
-    async with gateway(h, slow) as (address, _), httpx.AsyncClient() as caller:
+    async with gateway(h, slow) as (address, _), httpx2.AsyncClient() as caller:
         r = await caller.post(address + CHAT, json=BODY, headers=h.auth(h.key()))
     assert r.content == b"data: a\n\ndata: b\n\n"
 
@@ -268,7 +268,7 @@ async def test_answers_of_a_compressing_backend_are_readable(h, stream, always):
             return Response(gzip.compress(text), headers={"content-encoding": "gzip"})
         return Response(text)
 
-    async with gateway(h, compressing) as (address, _), httpx.AsyncClient() as caller:
+    async with gateway(h, compressing) as (address, _), httpx2.AsyncClient() as caller:
         r = await caller.post(address + CHAT, json={**BODY, "stream": stream},
                               headers=h.auth(h.key()))
     assert r.content == text and "content-encoding" not in r.headers

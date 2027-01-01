@@ -48,7 +48,7 @@ Accept llama-swap's `sha256:<hex>` key syntax so keys files are portable.
 
 ## Components
 
-- `gateway` container: Python (Starlette or FastAPI, uvicorn, httpx). Host
+- `gateway` container: Python (Starlette or FastAPI, uvicorn, httpx2). Host
   networking, so it can reach backends bound to 127.0.0.1 (Ollama binds to
   loopback by default). Listens on 127.0.0.1 only; the front door forwards to it.
 - Front-door containers, as Compose profiles:
