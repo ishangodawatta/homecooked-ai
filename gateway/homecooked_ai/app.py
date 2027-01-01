@@ -516,7 +516,9 @@ class TimedWrites:
             cut = cut_by(e)
             raise
         finally:
-            if when_sent := scope.get("state", {}).get("when_sent"):
+            # Taken out, as it holds the request body, and the web server keeps the
+            # state while the connection idles.
+            if when_sent := scope.get("state", {}).pop("when_sent", None):
                 when_sent(sent, cut=None if whole else cut)
 
 

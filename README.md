@@ -942,18 +942,21 @@ Such a line ends with `cut=` and who ended the answer:
 A line without `cut` does not prove that the caller got the answer. It means that
 the gateway handed all of it to the caller's connection, of which the caller may
 not have read the last few hundred kilobytes. Nor can the gateway tell if the
-backend ended an answer early but in the normal way. `cut=caller` can also be a
-caller that had what it needed, and hung up after `data: [DONE]` without waiting
-for the end of the stream.
+backend ended an answer early but in the normal way.
+
+A complete stream may show `cut=caller`. Some common clients, among them the
+official OpenAI Python client (unless its async version is used), hang up once they
+have read `data: [DONE]`, which can be just before the gateway sends the stream's end.
 
 `cut` is only for answers that had begun. If a whole answer fails at the backend,
 the caller gets a 502 or 504 instead, and the line has that status and no `cut`.
 Background jobs have no request line, so no `cut` either: a job whose answer is
 broken off or runs out of time is `failed`, and collecting a result is not logged.
 
-When asked to stop, the gateway first finishes the answers it is sending, so
-`shutdown` is rare. If it is killed before that, as Docker does after 10 seconds,
-those answers get no line.
+When asked to stop, the gateway first finishes the answers it is sending. If it is
+killed before that, as Docker does after 10 seconds, those answers get no line. So
+neither produces `cut=shutdown`: it needs a stop that cancels answers but lets the
+gateway write their lines.
 
 An unexpected failure gets an `error` line, for example when a background job
 fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
@@ -962,7 +965,7 @@ fails for no documented reason, when the backend breaks off a streamed answer, o
 the request keeps its own line, with the status already sent:
 
 ```text
-2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:616
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:618
 ```
 
 `source` is the part that reported it, `type` the kind of exception (with its
