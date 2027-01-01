@@ -919,12 +919,13 @@ caller receives it.
 
 The line of an answer, streamed or whole, is written when the answer ends, also if
 it is cut short because the caller leaves or stops reading. It then has the status
-already sent, and `bytes_out` is smaller than the whole answer. For a whole
-answer, `bytes_out` is what the gateway handed to the caller's connection, of
-which the caller may not have read the last few hundred kilobytes, and `run_ms`
-does not include the sending. When asked to stop, the gateway first finishes the
-answers it is sending. If it is killed before that, as Docker does after 10
-seconds, those answers get no line.
+already sent, and `bytes_out` is usually smaller than the whole answer. It can
+still be the full size if only the end was lost, so the line alone does not prove
+that the caller got a complete answer. For a whole answer, `bytes_out` is what the
+gateway handed to the caller's connection, of which the caller may not have read
+the last few hundred kilobytes, and `run_ms` does not include the sending. When
+asked to stop, the gateway first finishes the answers it is sending. If it is
+killed before that, as Docker does after 10 seconds, those answers get no line.
 
 An unexpected failure gets an `error` line, for example when a background job
 fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
