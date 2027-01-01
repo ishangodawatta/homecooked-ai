@@ -20,6 +20,7 @@ CHAT, JOBS = "/v1/chat/completions", "/v1/jobs"
 CALLS, SIZE = 10, 8 * 1024 * 1024
 STREAM = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
           b"Transfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\n")  # and then nothing more
+REFUSAL = b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n"
 
 
 @contextlib.contextmanager
@@ -42,9 +43,14 @@ def no_collector():
 @contextlib.asynccontextmanager
 async def raw_backend(h, answer):
     """Give `h` a backend that takes every call and sends the bytes in `answer`, then
-    nothing more. If it is None, connections are refused."""
+    nothing more. REFUSAL it sends once a call has begun to arrive, and hangs up. If
+    `answer` is None, connections are refused."""
     async def serve(reader, writer):
         with contextlib.suppress(ConnectionError):
+            if answer == REFUSAL:
+                await reader.read(65536)  # the buffers on the way cannot hold the rest
+                writer.write(answer)
+                return writer.transport.abort()
             writer.write(answer)
             while await reader.read(65536):  # until the gateway hangs up
                 pass
@@ -66,6 +72,7 @@ async def raw_backend(h, answer):
     ("backend down", 502, None, {}),
     ("run limit", 504, b"", {"max_run": 0.2}),
     ("silent backend", 504, b"", {"backend_timeout": 0.2}),
+    ("refused upload", 502, REFUSAL, {}),  # the gateway reads no answer before it has sent all
     ("unknown model", 404, None, {}),
     ("queue full", 503, None, {}),
     ("queue timeout", 503, None, {"max_wait": 0.05}),
