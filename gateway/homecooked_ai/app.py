@@ -48,6 +48,8 @@ WRITE_SECONDS = 30
 # Most of an answer written at once. The web server takes a write of any size
 # without waiting, so only the next one shows whether the caller is reading.
 WRITE_BYTES = 64 * 1024
+# Longest the health check of one backend may take in all. The others wait for it.
+CHECK_SECONDS = 10
 # What sending to a backend raises if it cannot be reached. All but the first are for
 # a mistyped address, of which httpx2 checks only a part. A port over 65535 gives an
 # OverflowError, in a group if it comes from connecting.
@@ -369,12 +371,15 @@ class Gateway:
         for backend in self.config.backends.values():
             headers = {"authorization": f"Bearer {backend.api_key}"} if backend.api_key else {}
             try:
-                r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
+                async with asyncio.timeout(CHECK_SECONDS):
+                    r = await self.client.get(f"{backend.url}/models", headers=headers, timeout=5)
                 r.raise_for_status()
                 # An id that is not text, or cannot be sent, would break the whole list.
                 backend.listed = [m["id"] for m in r.json().get("data", [])
                                   if isinstance(m.get("id"), str) and m["id"].isprintable()]
                 backend.up, backend.fault = True, None
+            except TimeoutError:  # the backend is slow, which is no fault to report
+                backend.up, backend.fault = False, None
             except Exception as e:  # whatever it is, the other backends need their turn
                 backend.up = False
                 fault = type(e) if is_fault(e) else None

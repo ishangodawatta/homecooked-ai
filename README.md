@@ -732,8 +732,9 @@ seconds.
 ```
 
 `up` is the result of the gateway's last `GET /models` on the backend, checked
-every 30 seconds. `held_elsewhere` is true when another program holds the lock
-file. The response contains no prompts and no other callers' key names.
+every 30 seconds. It is false if the backend sends nothing for 5 seconds or its
+whole answer takes more than 10. `held_elsewhere` is true when another program
+holds the lock file. The response contains no prompts and no other callers' key names.
 
 ### `GET /health`
 
@@ -865,6 +866,10 @@ code. Once a stream has begun, its status has already been sent, so the gateway 
 the connection instead: the answer is cut short, without the end that marks a whole
 one. `BACKEND_TIMEOUT_SECONDS` cuts a stream short in the same way. For answers that
 need longer, raise `MAX_RUN_SECONDS`.
+
+If you set `BACKEND_TIMEOUT_SECONDS` above 1800 and leave `MAX_RUN_SECONDS` empty,
+the same figure is also the limit on the whole call. If answers may run for longer
+than that, set `MAX_RUN_SECONDS` higher.
 
 A streaming caller that stops reading but stays connected must not hold its slot
 and the lock for ever either. Once the buffers on the way are full and the caller

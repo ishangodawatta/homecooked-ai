@@ -15,9 +15,11 @@ import subprocess
 import sys
 import zlib
 
+import httpx
 import pytest
 
 from conftest import until
+from homecooked_ai import app as gateway_app
 from homecooked_ai.keys import KeyStore
 
 CHAT = "/v1/chat/completions"
@@ -403,6 +405,43 @@ async def test_silent_backend_is_given_up(tmp_path):
         await next_call_works(gw, backend)
         error, = [line for line in gw.log().splitlines() if " error " in line]
         assert " type=httpx2.ReadTimeout " in error
+
+
+@pytest.mark.parametrize("endless", [ENDLESS_HEAD, ENDLESS_BODY], ids=["head", "body"])
+async def test_health_check_that_goes_on_is_given_up(make, monkeypatch, caplog, endless):
+    """Its backend is down, and the next one is still checked."""
+    monkeypatch.setattr(gateway_app, "CHECK_SECONDS", 1, raising=False)
+    hung_up = asyncio.Event()
+
+    async def go_on_listing(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        with contextlib.suppress(ConnectionError):
+            writer.write(endless[0])
+            while True:
+                writer.write(endless[1])
+                await writer.drain()
+                await asyncio.sleep(0.05)
+        hung_up.set()
+        writer.close()
+
+    servers = [await asyncio.start_server(serve, "127.0.0.1", 0)
+               for serve in (go_on_listing, Backend().serve)]
+    h = await make({"backends": [
+        {"name": name, "url": "http://127.0.0.1:%d/v1" % server.sockets[0].getsockname()[1]}
+        for name, server in zip(("slow", "good"), servers)]})
+    slow, good = h.gw.config.backends.values()
+    slow.up, good.up = True, False
+    try:
+        async with httpx.AsyncClient() as h.gw.client:
+            async with asyncio.timeout(10):
+                await h.gw.poll_backends()
+            assert (slow.up, good.up) == (False, True)
+            await asyncio.wait_for(hung_up.wait(), 5)  # while the client is still open
+    finally:
+        for server in servers:
+            server.close()
+    # A slow backend is no fault of the gateway's, so it gets no error line.
+    assert not [r for r in caplog.records if r.name == "homecooked_ai"]
 
 
 def test_nothing_else_writes_exception_text():
