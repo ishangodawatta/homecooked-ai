@@ -15,7 +15,7 @@ import subprocess
 import sys
 import zlib
 
-import httpx
+import httpx2
 import pytest
 
 from conftest import until
@@ -170,16 +170,16 @@ async def test_broken_stream_leaves_no_content_in_the_log(tmp_path, fault):
         request, = [line for line in lines if " request " in line]
         assert "status=200 stream=true" in request
         error, = [line for line in lines if " error " in line]
-        assert re.search(r"type=httpx\S*\.\w+Error\b.* at=homecooked_ai/app\.py:\d+", error)
+        assert re.search(r"type=httpx2\S*\.\w+Error\b.* at=homecooked_ai/app\.py:\d+", error)
 
 
 NOT_ASCII = "KEY-MARKER-\u00e9"
 # Address, key and the kind of exception, if it is one that no working server gives.
-BAD_BACKENDS = [("http://localhost:port/v1", "", "httpx.InvalidURL"),
+BAD_BACKENDS = [("http://localhost:port/v1", "", "httpx2.InvalidURL"),
                 ("http://127.0.0.1:99999/v1", "", "OverflowError"),
                 ("http://a..b/v1", "", ""),
                 ("http://", "", r"\S+"),
-                ("localhost:1/v1", "", "httpx.UnsupportedProtocol"),
+                ("localhost:1/v1", "", "httpx2.UnsupportedProtocol"),
                 ("{backend}", NOT_ASCII, "UnicodeEncodeError")]
 
 
@@ -404,7 +404,7 @@ async def test_silent_backend_is_given_up(tmp_path):
         assert FIRST in answer and not answer.endswith(END)
         await next_call_works(gw, backend)
         error, = [line for line in gw.log().splitlines() if " error " in line]
-        assert " type=httpx.ReadTimeout " in error
+        assert " type=httpx2.ReadTimeout " in error
 
 
 @pytest.mark.parametrize("endless", [ENDLESS_HEAD, ENDLESS_BODY], ids=["head", "body"])
@@ -432,7 +432,7 @@ async def test_health_check_that_goes_on_is_given_up(make, monkeypatch, caplog, 
     slow, good = h.gw.config.backends.values()
     slow.up, good.up = True, False
     try:
-        async with httpx.AsyncClient() as h.gw.client:
+        async with httpx2.AsyncClient() as h.gw.client:
             async with asyncio.timeout(10):
                 await h.gw.poll_backends()
             assert (slow.up, good.up) == (False, True)

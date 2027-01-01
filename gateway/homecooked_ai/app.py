@@ -16,7 +16,7 @@ from functools import partial
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import TypeVar
 
-import httpx
+import httpx2
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.cors import CORSMiddleware
@@ -51,16 +51,16 @@ WRITE_BYTES = 64 * 1024
 # Longest the health check of one backend may take in all. The others wait for it.
 CHECK_SECONDS = 10
 # What sending to a backend raises if it cannot be reached. All but the first are for
-# a mistyped address, of which httpx checks only a part. A port over 65535 gives an
+# a mistyped address, of which httpx2 checks only a part. A port over 65535 gives an
 # OverflowError, in a group if it comes from connecting.
-UNREACHABLE = (httpx.HTTPError, httpx.InvalidURL, ValueError, OverflowError, ExceptionGroup)
+UNREACHABLE = (httpx2.HTTPError, httpx2.InvalidURL, ValueError, OverflowError, ExceptionGroup)
 
 
 def is_fault(exc: Exception) -> bool:
     """Whether a failed call to a backend is due to its address or key, or to a fault
     here, and so not a server that is down, slow or refusing."""
-    return (not isinstance(exc, httpx.HTTPError)
-            or isinstance(exc, (httpx.UnsupportedProtocol, httpx.LocalProtocolError)))
+    return (not isinstance(exc, httpx2.HTTPError)
+            or isinstance(exc, (httpx2.UnsupportedProtocol, httpx2.LocalProtocolError)))
 
 
 # The error of a job whose backend gave none, or an answer that is no JSON object.
@@ -113,7 +113,7 @@ class Gateway:
     config: Config
     keys: KeyStore
     log: Log
-    client: httpx.AsyncClient
+    client: httpx2.AsyncClient
     scheduler: Scheduler = field(init=False)
     lock: HostLock = field(init=False)
     memory: BodyMemory = field(init=False)
@@ -305,9 +305,9 @@ class Gateway:
         self.scheduler.release(p.resolved.backend.name, ran)
         p.share.release()
 
-    def backend_request(self, p: Prepared) -> httpx.Request:
+    def backend_request(self, p: Prepared) -> httpx2.Request:
         backend = p.resolved.backend
-        # httpx would ask for compressed answers. A caller is not told of any
+        # httpx2 would ask for compressed answers. A caller is not told of any
         # compression, so it could not read them.
         headers = {"content-type": p.content_type, "accept-encoding": "identity"}
         if backend.api_key:
@@ -315,13 +315,13 @@ class Gateway:
         return self.client.build_request(
             "POST", f"{backend.url}/{p.endpoint.path}", headers=headers,
             content=p.body,
-            timeout=httpx.Timeout(self.settings.backend_timeout, connect=10))
+            timeout=httpx2.Timeout(self.settings.backend_timeout, connect=10))
 
-    async def send(self, p: Prepared) -> httpx.Response:
+    async def send(self, p: Prepared) -> httpx2.Response:
         try:
             async with asyncio.timeout_at(p.end):
                 return await self.client.send(self.backend_request(p), stream=True)
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx2.TimeoutException):
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
         except UNREACHABLE as e:
@@ -337,10 +337,10 @@ class Gateway:
         try:
             async with asyncio.timeout_at(p.end):
                 content = await upstream.aread()
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx2.TimeoutException):
             raise ApiError(504, "server_error", "backend_timeout",
                            "The backend took too long to answer.") from None
-        except httpx.HTTPError:
+        except httpx2.HTTPError:
             raise ApiError(502, "server_error", "backend_unavailable",
                            "The backend sent a malformed response.",
                            retry_after=self.scheduler.retry_after()) from None
@@ -393,7 +393,7 @@ class Gateway:
             await asyncio.sleep(self.settings.health_interval)
 
 
-def content_type(answer: httpx.Response, default: str) -> str:
+def content_type(answer: httpx2.Response, default: str) -> str:
     """The backend's, written so that Starlette, which encodes it as Latin-1, sends
     the same bytes. It would raise for other characters."""
     value = answer.headers.get("content-type", default)
@@ -780,8 +780,8 @@ def create_app(settings: Settings | None = None) -> Starlette:
     settings = settings or Settings.from_env()
     gw = Gateway(settings, Config.load(settings), KeyStore(settings.keys_file),
                  Log(settings.log_level, settings.log_format),
-                 httpx.AsyncClient(
-                     timeout=httpx.Timeout(settings.backend_timeout, connect=10),
+                 httpx2.AsyncClient(
+                     timeout=httpx2.Timeout(settings.backend_timeout, connect=10),
                      # All callers share the client, so it must keep no cookies.
                      cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[]))))
     return build_app(gw)

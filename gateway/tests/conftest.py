@@ -3,7 +3,7 @@ import contextlib
 import json
 import os
 
-import httpx
+import httpx2
 import pytest
 import uvicorn
 from starlette.applications import Starlette
@@ -108,7 +108,7 @@ class Harness:
                             backend_url="http://backend/v1", **overrides)
         cfg = (Config.from_dict(config, settings) if config is not None
                else Config.load(settings))
-        backend_client = httpx.AsyncClient(transport=httpx.ASGITransport(self.backend.app()))
+        backend_client = httpx2.AsyncClient(transport=httpx2.ASGITransport(self.backend.app()))
         self.store = KeyStore(self.keys_path)
 
         class Sink:
@@ -124,7 +124,7 @@ class Harness:
 
         self.gw = Gateway(settings, cfg, self.store, Log("info", "text", Sink()), backend_client)
         self.app = build_app(self.gw, poll=False)
-        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(self.app),
+        self.client = httpx2.AsyncClient(transport=httpx2.ASGITransport(self.app),
                                         base_url="http://gw")
 
     def key(self, name="t", **kw) -> str:
@@ -160,7 +160,7 @@ def make(tmp_path):
 
 
 class Caller:
-    """A caller that can disconnect, which httpx's in-process client cannot.
+    """A caller that can disconnect, which httpx2's in-process client cannot.
 
     Speaks ASGI to the gateway: sends the whole request at once, then stays
     connected until leave(). With `stall`, sending it a message of that ASGI
