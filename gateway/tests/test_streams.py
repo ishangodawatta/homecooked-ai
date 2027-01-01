@@ -110,7 +110,7 @@ async def answer_line(h, status=200, stream=False, cut="") -> int:
     await until(lambda: h.log_lines)
     line, = h.log_lines
     assert f"status={status} stream={str(stream).lower()}" in line and "SECRET" not in line
-    assert line.endswith(f" cut={cut}") if cut else "cut" not in line
+    assert line.endswith(f" cut={cut}") if cut else " cut=" not in line
     return int(re.search(r" bytes_out=(\d+)", line)[1])
 
 
@@ -253,7 +253,8 @@ async def test_complete_answer_has_no_marker(h, stream, fmt):
         assert len(r.content) == 130_000
         await until(lambda: h.log_lines)
     line, = h.log_lines
-    assert "130000" in line and "cut" not in line and "SECRET" not in line
+    assert "130000" in line and "SECRET" not in line
+    assert " cut=" not in line and '"cut"' not in line
 
 
 async def test_whole_answers_arrive_unchanged(h):

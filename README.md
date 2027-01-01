@@ -902,7 +902,7 @@ docker compose logs -f gateway
 
 One line per request, with time, request id, path, key name, model, backend,
 status, whether it streamed, queue wait, run time, request and response sizes,
-and token counts when the backend reports them:
+token counts when the backend reports them, and `cut` if the answer was cut short:
 
 ```text
 2026-01-01T12:00:05Z info request id=req_5Tg1 path=/v1/chat/completions key=laptop model=gemma3:4b backend=ollama status=200 stream=false queue_ms=1200 run_ms=5300 bytes_in=812 bytes_out=1540 tokens_in=42 tokens_out=180
@@ -924,13 +924,36 @@ caller receives it.
 
 The line of an answer, streamed or whole, is written when the answer ends, also if
 it is cut short because the caller leaves or stops reading. It then has the status
-already sent, and `bytes_out` is usually smaller than the whole answer. It can
-still be the full size if only the end was lost, so the line alone does not prove
-that the caller got a complete answer. For a whole answer, `bytes_out` is what the
-gateway handed to the caller's connection, of which the caller may not have read
-the last few hundred kilobytes, and `run_ms` does not include the sending. When
-asked to stop, the gateway first finishes the answers it is sending. If it is
-killed before that, as Docker does after 10 seconds, those answers get no line.
+already sent, and `bytes_out` is usually smaller than the whole answer, but can
+still be the full size if only the end was lost. For a whole answer, `bytes_out`
+is what the gateway handed to the caller's connection, and `run_ms` does not
+include the sending.
+
+Such a line ends with `cut=` and who ended the answer:
+
+| `cut` | Meaning |
+|---|---|
+| `caller` | The caller left, or read nothing for 30 seconds, before the end was sent |
+| `backend` | The backend broke off a stream |
+| `limit` | `MAX_RUN_SECONDS` or `BACKEND_TIMEOUT_SECONDS` ran out during a stream |
+| `shutdown` | The gateway was stopped without waiting for the answer |
+| `gateway` | The gateway itself failed; an `error` line says where |
+
+A line without `cut` does not prove that the caller got the answer. It means that
+the gateway handed all of it to the caller's connection, of which the caller may
+not have read the last few hundred kilobytes. Nor can the gateway tell if the
+backend ended an answer early but in the normal way. `cut=caller` can also be a
+caller that had what it needed, and hung up after `data: [DONE]` without waiting
+for the end of the stream.
+
+`cut` is only for answers that had begun. If a whole answer fails at the backend,
+the caller gets a 502 or 504 instead, and the line has that status and no `cut`.
+Background jobs have no request line, so no `cut` either: a job whose answer is
+broken off or runs out of time is `failed`, and collecting a result is not logged.
+
+When asked to stop, the gateway first finishes the answers it is sending, so
+`shutdown` is rare. If it is killed before that, as Docker does after 10 seconds,
+those answers get no line.
 
 An unexpected failure gets an `error` line, for example when a background job
 fails for no documented reason, when the backend breaks off a streamed answer, or when a time limit on the backend cuts one short
@@ -939,7 +962,7 @@ fails for no documented reason, when the backend breaks off a streamed answer, o
 the request keeps its own line, with the status already sent:
 
 ```text
-2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:598
+2026-01-01T12:00:09Z error error source=uvicorn.error type=httpx2.RemoteProtocolError raised=_transports/default.py:112 at=homecooked_ai/app.py:616
 ```
 
 `source` is the part that reported it, `type` the kind of exception (with its
