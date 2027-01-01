@@ -124,6 +124,11 @@ class Prepared:
     content_type: str  # of `body`
     end: float = math.inf  # by the event loop's clock, when its run must end; see admit()
 
+    async def content(self) -> AsyncIterator[bytes]:
+        """The body, for the HTTP client, which so holds only this object and not the
+        bytes: finish() can then free them, whatever still holds the client's request."""
+        yield self.body
+
 
 @dataclass
 class Gateway:
@@ -322,17 +327,19 @@ class Gateway:
         await self.lock.release()
         self.scheduler.release(p.resolved.backend.name, ran)
         p.share.release()
+        p.body = b""  # no longer counted, so not to be kept
 
     def backend_request(self, p: Prepared) -> httpx2.Request:
         backend = p.resolved.backend
         # httpx2 would ask for compressed answers. A caller is not told of any
         # compression, so it could not read them.
-        headers = {"content-type": p.content_type, "accept-encoding": "identity"}
+        headers = {"content-type": p.content_type, "accept-encoding": "identity",
+                   "content-length": str(len(p.body))}  # or it would be sent in chunks
         if backend.api_key:
             headers["authorization"] = f"Bearer {backend.api_key}"
         return self.client.build_request(
             "POST", f"{backend.url}/{p.endpoint.path}", headers=headers,
-            content=p.body,
+            content=p.content(),
             timeout=httpx2.Timeout(self.settings.backend_timeout, connect=10))
 
     async def send(self, p: Prepared) -> httpx2.Response:
@@ -616,7 +623,6 @@ def build_app(gw: Gateway, poll: bool = True,
                 raise
             ran = time.monotonic() - started
             await gw.finish(p, ran)
-            p.body = b""  # not to be kept until the caller has read the answer
             request.state.when_sent = partial(gw.log_request, rid, p, key, status, wait, ran,
                                               tokens=token_counts(content))
             return Response(content, status_code=status, media_type=ctype, headers=headers)
