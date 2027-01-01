@@ -75,16 +75,20 @@ def report(exc: Exception) -> None:
 
 
 def let_go(exc: BaseException | None) -> None:
-    """Empty the finished calls that an exception, and those that led to it, went
-    through. It still says where it was raised.
+    """Break the cycles that an exception, and those that led to it, are part of. It
+    still says where it was raised.
 
-    An exception holds the frames of those calls, and asyncio, contextlib and Starlette
-    keep it in some of them: a cycle. Until Python's garbage collector ran, which takes
-    no account of size, that would hold the request body, uncounted by BodyMemory.
+    An exception holds the calls it went through, with all their variables, and asyncio,
+    contextlib and Starlette keep it in some of those. Until Python's garbage collector
+    ran, which takes no account of size, that would hold the request body, though
+    BodyMemory no longer counts it.
     """
     while exc:
         traceback.clear_frames(exc.__traceback__)  # passes over calls still running
-        exc = exc.__cause__ or exc.__context__
+        behind = exc.__cause__ or exc.__context__
+        if exc.__suppress_context__:  # never shown; Starlette's is a group with exc in it
+            exc.__context__ = None
+        exc = behind
 
 
 @dataclass
@@ -397,6 +401,7 @@ class Gateway:
             except TimeoutError:  # the backend is slow, which is no fault to report
                 backend.up, backend.fault = False, None
             except Exception as e:  # whatever it is, the other backends need their turn
+                let_go(e)  # a call for an unknown model waits for this, with its body
                 backend.up = False
                 fault = type(e) if is_fault(e) else None
                 if fault and fault != backend.fault:  # once, not at every check
