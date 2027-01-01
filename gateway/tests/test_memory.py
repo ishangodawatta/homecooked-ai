@@ -14,11 +14,12 @@ import httpx2
 import pytest
 
 from conftest import Caller, until
+from homecooked_ai import app as gateway_app
 
 CHAT, JOBS = "/v1/chat/completions", "/v1/jobs"
 CALLS, SIZE = 10, 8 * 1024 * 1024
-BROKEN_STREAM = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-                 b"Transfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\nnot a length\r\n")
+STREAM = (b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+          b"Transfer-Encoding: chunked\r\n\r\n5\r\ndata:\r\n")  # and then nothing more
 
 
 @contextlib.contextmanager
@@ -71,14 +72,19 @@ async def raw_backend(h, answer):
     ("caller leaves", 499, b"", {}),
     ("cancelled", None, b"", {}),
     ("failed job", 202, None, {}),
-    ("broken stream", 200, BROKEN_STREAM, {}),
+    ("broken stream", 200, STREAM + b"not a length\r\n", {}),
+    ("caller leaves a stream", 200, STREAM, {}),
+    ("run limit in a stream", 200, STREAM, {"max_run": 1}),
+    ("stalled caller", 200, STREAM, {}),
 ])
-async def test_failed_calls_do_not_keep_their_bodies(h, capsys, case, status, answer, limits):
+async def test_failed_calls_do_not_keep_their_bodies(
+        h, capsys, monkeypatch, case, status, answer, limits):
+    monkeypatch.setattr(gateway_app, "WRITE_SECONDS", 0.1)  # only a stalled caller meets it
     for name, seconds in limits.items():
         object.__setattr__(h.gw.settings, name, seconds)  # the settings are frozen
     slot, key = h.gw.scheduler.slots["backend"], h.key()
     body = {"model": "other" if case == "unknown model" else "m1", "messages": [],
-            "stream": case == "broken stream", "pad": "x" * SIZE}
+            "stream": status == 200, "pad": "x" * SIZE}
     refused = case.startswith("queue")
     if refused:
         await h.gw.scheduler.acquire("backend", 0, 1)
@@ -96,11 +102,13 @@ async def test_failed_calls_do_not_keep_their_bodies(h, capsys, case, status, an
     async with raw_backend(h, answer):
         with no_collector() as held:
             for _ in range(CALLS):
-                caller = Caller(h, JOBS if case == "failed job" else CHAT, key, body)
-                if case in ("caller leaves", "cancelled"):
-                    await until(lambda: slot.running == 1, timeout=10)
-                    await asyncio.sleep(0.05)  # into the call to the backend
-                    caller.leave() if case == "caller leaves" else caller.task.cancel()
+                caller = Caller(h, JOBS if case == "failed job" else CHAT, key, body,
+                                stall="http.response.body" if case == "stalled caller" else "")
+                if case.startswith("caller leaves") or case == "cancelled":
+                    await until(lambda: caller.status if status == 200 else slot.running,
+                                timeout=10)
+                    await asyncio.sleep(0.05)  # into the call to the backend, or the stream
+                    caller.task.cancel() if case == "cancelled" else caller.leave()
                 await asyncio.wait_for(caller.task, 10)
                 assert caller.status == status
                 await until(lambda: all(job.finished for job in h.gw.jobs.values()), timeout=10)
