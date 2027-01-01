@@ -59,6 +59,7 @@ async def raw_call(h, address, path=CHAT, body=BODY, key=None):
             sock, f"{method} {path} HTTP/1.1\r\nHost: gw\r\n"
                   f"Authorization: Bearer {key or h.key('raw')}\r\n"
                   f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        del body  # for tests that measure memory
         assert await loop.sock_recv(sock, 12) == b"HTTP/1.1 200"
         yield lambda n: loop.sock_recv(sock, n)
 
@@ -276,6 +277,38 @@ async def test_whole_answers_arrive_unchanged(h):
             assert len(connections) == 1
             assert await answer_line(h, 400) == size
             h.log_lines.clear()
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_idle_connection_does_not_keep_the_request_body(h, stream):
+    """uvicorn keeps the last request's state until the next one or for 5 seconds."""
+    size, key = 8 * 1024 * 1024, h.key()
+    body = {**BODY, "stream": stream, "pad": "x" * size}
+    end = END if stream else b"{}"
+
+    async def short(request: Request):
+        async for _ in request.stream():  # and keep none of it
+            pass
+        if stream:
+            return StreamingResponse(iter([b"data: [DONE]\n\n"]))
+        return Response(end)
+
+    async with gateway(h, short) as (address, connections):
+        tracemalloc.start()  # `body` is there already, so it does not count
+        try:
+            async with raw_call(h, address, body=body, key=key) as read:
+                answer = b""
+                while not answer.endswith(end):
+                    assert (piece := await read(65536))
+                    answer += piece
+                await answer_line(h, stream=stream)
+                gc.collect()
+                held, most = tracemalloc.get_traced_memory()
+                assert connections  # still open, so this is the case meant
+                assert h.gw.memory.held == 0
+                assert most > size and held < size / 4
+        finally:
+            tracemalloc.stop()
 
 
 async def test_large_job_result_arrives_unchanged(h):
